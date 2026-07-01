@@ -4,7 +4,13 @@
       "Bash(npm install:*)",
       "Bash(npm run:*)",
       "Bash(git add:*)",
-      "Bash(git commit:*)"
+      "Bash(git commit:*)",
+      "Read(//home/hiepnv/Downloads/**)",
+      "Bash(python3 -c \"import json; d=json.load\\(open\\('/home/hiepnv/Downloads/crawl-data-492104-6b035b0812b4.json'\\)\\); print\\(list\\(d.keys\\(\\)\\)\\); print\\('type:', d.get\\('type'\\)\\)\")",
+      "Bash(git add *)",
+      "Bash(git commit -m ' *)",
+      "Bash(npx tsc *)",
+      "Bash(npm run *)"
     ]
   }
 }

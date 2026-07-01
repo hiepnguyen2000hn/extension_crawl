@@ -1,4 +1,5 @@
 // Background Service Worker — Crawl Linked
+import { readPostUrls } from '../lib/directSheet'
 
 // ── Side Panel: click icon → mở panel bên phải ───────────────────────────────
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {})
@@ -264,6 +265,51 @@ async function startLinkedInViaTab(payload: SheetPayload) {
   }
 }
 
+// ── Auto Like / Auto Comment — đọc sheet trực tiếp (chưa gọi LinkedIn thật) ───
+
+type DirectSheetPayload = { spreadsheet_id: string; gid: number | null }
+
+async function _appendAutoLikeCommentLog(line: string) {
+  const data = await chrome.storage.local.get(['autoLikeCommentLogs'])
+  const logs: string[] = data.autoLikeCommentLogs ?? []
+  logs.push(line)
+  await chrome.storage.local.set({ autoLikeCommentLogs: logs.slice(-200) })
+}
+
+function _broadcastAutoLikeComment(msg: object) {
+  chrome.runtime.sendMessage(msg).catch(() => { /* popup có thể đang đóng */ })
+}
+
+async function runDirectSheetPreview(payload: DirectSheetPayload, kind: 'like' | 'comment', label: string) {
+  await chrome.storage.local.set({ autoLikeCommentStatus: 'running', autoLikeCommentLogs: [] })
+  _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_STATUS', kind, status: 'running' })
+
+  const log = (line: string) => {
+    _appendAutoLikeCommentLog(line)
+    _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_LOG', kind, line })
+  }
+
+  try {
+    log(`▶ ${label} — đọc sheet trực tiếp…`)
+    const rows = await readPostUrls({ spreadsheetId: payload.spreadsheet_id, gid: payload.gid })
+    if (!rows.length) {
+      log('Không tìm thấy row nào có url trong urlPost1/urlPost2/urlPost3.')
+    } else {
+      for (const row of rows) {
+        log(`row #${row.index}: ${row.urls.join(', ')}`)
+      }
+      log(`✓ Đọc xong — ${rows.length} row có url (chưa thực hiện ${label.toLowerCase()} thật)`)
+    }
+    await chrome.storage.local.set({ autoLikeCommentStatus: 'done' })
+    _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_STATUS', kind, status: 'done' })
+  } catch (e: unknown) {
+    const msg = `✗ ${e instanceof Error ? e.message : String(e)}`
+    log(msg)
+    await chrome.storage.local.set({ autoLikeCommentStatus: 'error' })
+    _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_STATUS', kind, status: 'error' })
+  }
+}
+
 // ── Message handler ───────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'GET_NETWORK_LOG') {
@@ -312,6 +358,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === 'START_GEN_CONNECT_MSG') {
     startSheetJob('gen-connect-message', message.payload).catch(console.error)
+    sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'START_AUTO_LIKE') {
+    runDirectSheetPreview(message.payload, 'like', 'Auto Like').catch(console.error)
+    sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'START_AUTO_COMMENT') {
+    runDirectSheetPreview(message.payload, 'comment', 'Auto Comment').catch(console.error)
     sendResponse({ ok: true })
     return true
   }

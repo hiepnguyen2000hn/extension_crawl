@@ -51,6 +51,8 @@ export default function App() {
   const [colMessage,       setColMessage]       = useState('message')
   const [autoStatus,      setAutoStatus]      = useState<BtnStatus>('idle')
   const [genMsgRegen,     setGenMsgRegen]     = useState(false)
+  const [likeStatus,      setLikeStatus]      = useState<BtnStatus>('idle')
+  const [commentStatus,   setCommentStatus]   = useState<BtnStatus>('idle')
 
   // ── UI state ──────────────────────────────────────────────────────────────
   const [activeTab,  setActiveTab]  = useState<AppTab>('linkedin')
@@ -206,6 +208,17 @@ export default function App() {
         if (p.phase === 'done')   { setCompanyStatus('done');      setCompanyProgress(prev => ({ ...prev, phase: 'done', total: p.total ?? prev.total })); pushLog({ level: 'info', source: 'company', text: `✓ ${p.total} companies`, ts: Date.now() }) }
       }
       if (msg.type === 'CRAWL_COMPANY_RESULT') { const r = msg as CompanyCrawlResult; if (!r.ok) { setCompanyStatus('error'); pushLog({ level: 'error', source: 'company', text: `✗ ${r.error}`, ts: Date.now() }) } }
+      if (msg.type === 'AUTO_LIKE_COMMENT_LOG') {
+        const m = msg as unknown as { kind: 'like' | 'comment'; line: string }
+        pushLog({ level: /error|traceback/i.test(m.line) ? 'error' : 'info', source: m.kind, text: m.line, ts: Date.now() })
+        return
+      }
+      if (msg.type === 'AUTO_LIKE_COMMENT_STATUS') {
+        const m = msg as unknown as { kind: 'like' | 'comment'; status: string }
+        const s = m.status === 'running' ? 'fetching' : m.status as BtnStatus
+        if (m.kind === 'like') setLikeStatus(s); else setCommentStatus(s)
+        return
+      }
       if (msg.type === 'CRAWL_LEAD_CSV')    { setLeadCsv({ csv: (msg as CrawlCSVReady).csv, filename: (msg as CrawlCSVReady).filename }) }
       if (msg.type === 'CRAWL_COMPANY_CSV') { setCompanyCsv({ csv: (msg as CrawlCSVReady).csv, filename: (msg as CrawlCSVReady).filename }) }
     }
@@ -311,13 +324,23 @@ const handleCrawlWebsite = useCallback(async () => {
       .catch(err => { setAutoStatus('error'); pushLog({ level: 'error', source: 'sheet', text: err.message, ts: Date.now() }) })
   }, [sheetId, sheetGid, rowLimit, autoAction, messageTemplate, colMessage, colLinkedin, sendToTab, pushLog])
 
+  const handleAutoLikeComment = useCallback((kind: 'like' | 'comment') => {
+    if (!sheetId.trim()) return
+    const setStatus = kind === 'like' ? setLikeStatus : setCommentStatus
+    setStatus('fetching')
+    pushLog({ level: 'info', source: kind, text: `▶ Auto ${kind === 'like' ? 'Like' : 'Comment'} — ${sheetId.slice(0, 16)}…`, ts: Date.now() })
+    const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null }
+    chrome.runtime.sendMessage({ type: kind === 'like' ? 'START_AUTO_LIKE' : 'START_AUTO_COMMENT', payload })
+  }, [sheetId, sheetGid, pushLog])
+
   // ── Computed ──────────────────────────────────────────────────────────────
   const leadBusy    = leadStatus === 'fetching' || leadStatus === 'enriching'
   const companyBusy = companyStatus === 'fetching' || companyStatus === 'enriching'
   const websiteBusy = websiteStatus === 'fetching'
   const sheetBusy   = sheetStatus === 'fetching'
   const autoBusy    = autoStatus === 'fetching'
-  const anyActive   = leadBusy || companyBusy || websiteBusy || sheetBusy || autoBusy
+  const likeCommentBusy = likeStatus === 'fetching' || commentStatus === 'fetching'
+  const anyActive   = leadBusy || companyBusy || websiteBusy || sheetBusy || autoBusy || likeCommentBusy
   const hostname = (() => { try { return new URL(tabUrl).hostname } catch { return tabUrl } })()
   const isLinkedInPage = tabUrl.includes('linkedin.com/sales')
 
@@ -325,7 +348,7 @@ const handleCrawlWebsite = useCallback(async () => {
   const tabSources: Record<AppTab, string[]> = {
     linkedin: ['lead', 'company'],
     website:  ['website'],
-    sheet:    ['sheet'],
+    sheet:    ['sheet', 'like', 'comment'],
   }
   const visibleLogs = logs.filter(e => tabSources[activeTab].includes(e.source ?? ''))
 
@@ -485,6 +508,18 @@ const handleCrawlWebsite = useCallback(async () => {
                   color="var(--accent)" status={autoStatus} busy={autoBusy}
                   disabled={!sheetId.trim()} tick={tick} onClick={handleAutoAction} fullWidth
                 />
+
+                {/* Đọc trực tiếp urlPost1/2/3 từ sheet (chưa gọi LinkedIn thật) */}
+                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                  <CrawlButton
+                    label="AUTO LIKE" color="var(--accent2)" status={likeStatus} busy={likeStatus === 'fetching'}
+                    disabled={!sheetId.trim()} tick={tick} onClick={() => handleAutoLikeComment('like')}
+                  />
+                  <CrawlButton
+                    label="AUTO COMMENT" color="var(--accent2)" status={commentStatus} busy={commentStatus === 'fetching'}
+                    disabled={!sheetId.trim()} tick={tick} onClick={() => handleAutoLikeComment('comment')}
+                  />
+                </div>
               </>
             )}
           </div>
