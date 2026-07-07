@@ -390,7 +390,16 @@ const handleCrawlWebsite = useCallback(async () => {
       setLikeStatus('idle')
       pushLog({ level: 'info', source: 'like', text: `Tìm thấy ${items.length} bài viết có thể like`, ts: Date.now() })
       setLikeItems(items)
-      setLikeSelected(Object.fromEntries(items.map((_, i) => [i, true])))
+
+      // Initialize selection state by user key
+      const grouped = items.reduce((acc, item) => {
+        const key = item.entityUrn || item.name || 'Unknown'
+        if (!acc[key]) acc[key] = []
+        acc[key].push(item)
+        return acc
+      }, {} as Record<string, LikeableItem[]>)
+      setLikeSelected(Object.fromEntries(Object.keys(grouped).map(k => [k, true])))
+
       setLikeModalOpen(true)
     })
   }, [sheetId, sheetGid, pushLog])
