@@ -405,13 +405,36 @@ const handleCrawlWebsite = useCallback(async () => {
   }, [sheetId, sheetGid, pushLog])
 
   const handleSubmitAutoLike = useCallback(() => {
-    const selected = likeItems.filter((_, i) => likeSelected[i])
-    if (!selected.length) return
+    // [NEW] Group items
+    const grouped = likeItems.reduce((acc, item) => {
+      const key = item.entityUrn || item.name || 'Unknown'
+      if (!acc[key]) acc[key] = []
+      acc[key].push(item)
+      return acc
+    }, {} as Record<string, LikeableItem[]>)
+
+    // [NEW] Flatten selected users → posts
+    const selectedPosts = Object.entries(grouped)
+      .filter(([key, _]) => likeSelected[key])
+      .flatMap(([_, posts]) => posts)
+
+    if (!selectedPosts.length) return
+
     setLikeModalOpen(false)
     setLikeStatus('fetching')
+
+    // [NEW] Log with user count
+    const selectedUserCount = Object.keys(grouped).filter(k => likeSelected[k]).length
+    pushLog({
+      level: 'info',
+      source: 'like',
+      text: `▶ Auto Like — ${selectedPosts.length} bài đã chọn (${selectedUserCount} users)`,
+      ts: Date.now()
+    })
+
     const delayBaseMs = Math.max(0, Number(likeDelayBase) || 0) * 1000
     const delayJitterMs = Math.max(0, Number(likeDelayJitter) || 0) * 1000
-    sendToTab({ type: 'START_AUTO_LIKE_RUN', items: selected, delayBaseMs, delayJitterMs })
+    sendToTab({ type: 'START_AUTO_LIKE_RUN', items: selectedPosts, delayBaseMs, delayJitterMs })
       .catch(err => { setLikeStatus('error'); pushLog({ level: 'error', source: 'like', text: err.message, ts: Date.now() }) })
   }, [likeItems, likeSelected, likeDelayBase, likeDelayJitter, sendToTab, pushLog])
 
