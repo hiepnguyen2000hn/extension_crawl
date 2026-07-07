@@ -2,6 +2,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import type { CrawlProgress, CrawlResult, CompanyCrawlProgress, CompanyCrawlResult, LogEntry, CrawlCSVReady } from '../lib/types'
 import { checkServer, crawlUrl, type CrawlUrlResult } from '../lib/crawlWebsite'
+import type { LikeableItem } from '../lib/directSheet'
 
 type BtnStatus = 'idle' | 'fetching' | 'enriching' | 'done' | 'error'
 type AppTab = 'linkedin' | 'website' | 'sheet'
@@ -53,6 +54,16 @@ export default function App() {
   const [genMsgRegen,     setGenMsgRegen]     = useState(false)
   const [likeStatus,      setLikeStatus]      = useState<BtnStatus>('idle')
   const [commentStatus,   setCommentStatus]   = useState<BtnStatus>('idle')
+  const [likeModalOpen,   setLikeModalOpen]   = useState(false)
+  const [likeItems,       setLikeItems]       = useState<LikeableItem[]>([])
+  const [likeSelected,    setLikeSelected]    = useState<Record<number, boolean>>({})
+  const [likeDelayBase,   setLikeDelayBase]   = useState('300')
+  const [likeDelayJitter, setLikeDelayJitter] = useState('120')
+  const [commentModalOpen,   setCommentModalOpen]   = useState(false)
+  const [commentItems,       setCommentItems]       = useState<LikeableItem[]>([])
+  const [commentSelected,    setCommentSelected]    = useState<Record<number, boolean>>({})
+  const [commentDelayBase,   setCommentDelayBase]   = useState('300')
+  const [commentDelayJitter, setCommentDelayJitter] = useState('120')
 
   // ── UI state ──────────────────────────────────────────────────────────────
   const [activeTab,  setActiveTab]  = useState<AppTab>('linkedin')
@@ -227,14 +238,23 @@ export default function App() {
   }, [pushLog])
 
   // ── sendToTab helper ──────────────────────────────────────────────────────
+  // Luôn truy vấn tab active tại thời điểm gọi thay vì dùng `tabId` đã lưu trong
+  // state — side panel tồn tại xuyên suốt khi user đổi/đóng tab, nên tabId lưu
+  // sẵn dễ bị stale (Chrome báo "No tab with id: ..." và message không tới nơi).
   const sendToTab = useCallback(async (message: object) => {
-    if (!tabId) return
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+    const liveTabId = tabs[0]?.id
+    if (!liveTabId) throw new Error('Không tìm thấy tab đang active')
+    // frameId: 0 = frame chính (top-level) — content script cũng chạy trong mọi
+    // iframe con (all_frames: true trong manifest, kể cả iframe ad-tracking), nên
+    // nếu không giới hạn frame, action sẽ chạy nhầm trong iframe với context sai
+    // (referer sai, thiếu header trang thật) thay vì trang LinkedIn thật.
     return new Promise<void>((resolve, reject) => {
-      chrome.tabs.sendMessage(tabId, message, () => {
+      chrome.tabs.sendMessage(liveTabId, message, { frameId: 0 }, () => {
         if (chrome.runtime.lastError) {
-          chrome.scripting.executeScript({ target: { tabId }, files: ['content/content.js'] }, () => {
+          chrome.scripting.executeScript({ target: { tabId: liveTabId }, files: ['content/content.js'] }, () => {
             if (chrome.runtime.lastError) { reject(new Error(chrome.runtime.lastError.message)); return }
-            chrome.tabs.sendMessage(tabId, message, () => {
+            chrome.tabs.sendMessage(liveTabId, message, { frameId: 0 }, () => {
               if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message))
               else resolve()
             })
@@ -242,7 +262,7 @@ export default function App() {
         } else resolve()
       })
     })
-  }, [tabId])
+  }, [])
 
   // ── Handlers ──────────────────────────────────────────────────────────────
   const handleCrawlLead = useCallback(() => {
@@ -324,14 +344,67 @@ const handleCrawlWebsite = useCallback(async () => {
       .catch(err => { setAutoStatus('error'); pushLog({ level: 'error', source: 'sheet', text: err.message, ts: Date.now() }) })
   }, [sheetId, sheetGid, rowLimit, autoAction, messageTemplate, colMessage, colLinkedin, sendToTab, pushLog])
 
-  const handleAutoLikeComment = useCallback((kind: 'like' | 'comment') => {
+  const handleOpenAutoComment = useCallback(() => {
     if (!sheetId.trim()) return
-    const setStatus = kind === 'like' ? setLikeStatus : setCommentStatus
-    setStatus('fetching')
-    pushLog({ level: 'info', source: kind, text: `▶ Auto ${kind === 'like' ? 'Like' : 'Comment'} — ${sheetId.slice(0, 16)}…`, ts: Date.now() })
+    setCommentStatus('fetching')
+    pushLog({ level: 'info', source: 'comment', text: `▶ Auto Comment — đọc sheet…`, ts: Date.now() })
     const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null }
-    chrome.runtime.sendMessage({ type: kind === 'like' ? 'START_AUTO_LIKE' : 'START_AUTO_COMMENT', payload })
+    chrome.runtime.sendMessage({ type: 'START_AUTO_LIKE_FETCH', payload }, (res) => {
+      if (!res?.ok) {
+        setCommentStatus('error')
+        pushLog({ level: 'error', source: 'comment', text: `✗ ${res?.error ?? 'unknown error'}`, ts: Date.now() })
+        return
+      }
+      const items = res.items as LikeableItem[]
+      setCommentStatus('idle')
+      pushLog({ level: 'info', source: 'comment', text: `Tìm thấy ${items.length} bài viết có thể comment`, ts: Date.now() })
+      setCommentItems(items)
+      setCommentSelected(Object.fromEntries(items.map((_, i) => [i, true])))
+      setCommentModalOpen(true)
+    })
   }, [sheetId, sheetGid, pushLog])
+
+  const handleSubmitAutoComment = useCallback(() => {
+    const selected = commentItems.filter((_, i) => commentSelected[i])
+    if (!selected.length) return
+    setCommentModalOpen(false)
+    setCommentStatus('fetching')
+    const delayBaseMs = Math.max(0, Number(commentDelayBase) || 0) * 1000
+    const delayJitterMs = Math.max(0, Number(commentDelayJitter) || 0) * 1000
+    sendToTab({ type: 'START_AUTO_COMMENT_RUN', items: selected, delayBaseMs, delayJitterMs })
+      .catch(err => { setCommentStatus('error'); pushLog({ level: 'error', source: 'comment', text: err.message, ts: Date.now() }) })
+  }, [commentItems, commentSelected, commentDelayBase, commentDelayJitter, sendToTab, pushLog])
+
+  const handleOpenAutoLike = useCallback(() => {
+    if (!sheetId.trim()) return
+    setLikeStatus('fetching')
+    pushLog({ level: 'info', source: 'like', text: `▶ Auto Like — đọc sheet…`, ts: Date.now() })
+    const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null }
+    chrome.runtime.sendMessage({ type: 'START_AUTO_LIKE_FETCH', payload }, (res) => {
+      if (!res?.ok) {
+        setLikeStatus('error')
+        pushLog({ level: 'error', source: 'like', text: `✗ ${res?.error ?? 'unknown error'}`, ts: Date.now() })
+        return
+      }
+      const items = res.items as LikeableItem[]
+      setLikeStatus('idle')
+      pushLog({ level: 'info', source: 'like', text: `Tìm thấy ${items.length} bài viết có thể like`, ts: Date.now() })
+      setLikeItems(items)
+      setLikeSelected(Object.fromEntries(items.map((_, i) => [i, true])))
+      setLikeModalOpen(true)
+    })
+  }, [sheetId, sheetGid, pushLog])
+
+  const handleSubmitAutoLike = useCallback(() => {
+    const selected = likeItems.filter((_, i) => likeSelected[i])
+    if (!selected.length) return
+    setLikeModalOpen(false)
+    setLikeStatus('fetching')
+    const delayBaseMs = Math.max(0, Number(likeDelayBase) || 0) * 1000
+    const delayJitterMs = Math.max(0, Number(likeDelayJitter) || 0) * 1000
+    sendToTab({ type: 'START_AUTO_LIKE_RUN', items: selected, delayBaseMs, delayJitterMs })
+      .catch(err => { setLikeStatus('error'); pushLog({ level: 'error', source: 'like', text: err.message, ts: Date.now() }) })
+  }, [likeItems, likeSelected, likeDelayBase, likeDelayJitter, sendToTab, pushLog])
 
   // ── Computed ──────────────────────────────────────────────────────────────
   const leadBusy    = leadStatus === 'fetching' || leadStatus === 'enriching'
@@ -509,15 +582,15 @@ const handleCrawlWebsite = useCallback(async () => {
                   disabled={!sheetId.trim()} tick={tick} onClick={handleAutoAction} fullWidth
                 />
 
-                {/* Đọc trực tiếp urlPost1/2/3 từ sheet (chưa gọi LinkedIn thật) */}
+                {/* Đọc trực tiếp cột "Bài Viết" từ sheet — Auto Like gọi LinkedIn thật */}
                 <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                   <CrawlButton
                     label="AUTO LIKE" color="var(--accent2)" status={likeStatus} busy={likeStatus === 'fetching'}
-                    disabled={!sheetId.trim()} tick={tick} onClick={() => handleAutoLikeComment('like')}
+                    disabled={!sheetId.trim()} tick={tick} onClick={handleOpenAutoLike}
                   />
                   <CrawlButton
                     label="AUTO COMMENT" color="var(--accent2)" status={commentStatus} busy={commentStatus === 'fetching'}
-                    disabled={!sheetId.trim()} tick={tick} onClick={() => handleAutoLikeComment('comment')}
+                    disabled={!sheetId.trim()} tick={tick} onClick={handleOpenAutoComment}
                   />
                 </div>
               </>
@@ -555,6 +628,30 @@ const handleCrawlWebsite = useCallback(async () => {
         <span>v{manifest.version}</span>
         <span style={{ color: anyActive ? 'var(--warn)' : 'var(--dim)' }}>{anyActive ? '● running' : 'MV3 · TS · React'}</span>
       </footer>
+
+      {likeModalOpen && (
+        <AutoLikeModal
+          items={likeItems}
+          selected={likeSelected}
+          onToggle={i => setLikeSelected(prev => ({ ...prev, [i]: !prev[i] }))}
+          delayBase={likeDelayBase} onDelayBaseChange={setLikeDelayBase}
+          delayJitter={likeDelayJitter} onDelayJitterChange={setLikeDelayJitter}
+          onCancel={() => setLikeModalOpen(false)}
+          onSubmit={handleSubmitAutoLike}
+        />
+      )}
+
+      {commentModalOpen && (
+        <AutoCommentModal
+          items={commentItems}
+          selected={commentSelected}
+          onToggle={i => setCommentSelected(prev => ({ ...prev, [i]: !prev[i] }))}
+          delayBase={commentDelayBase} onDelayBaseChange={setCommentDelayBase}
+          delayJitter={commentDelayJitter} onDelayJitterChange={setCommentDelayJitter}
+          onCancel={() => setCommentModalOpen(false)}
+          onSubmit={handleSubmitAutoComment}
+        />
+      )}
     </div>
   )
 }
@@ -578,6 +675,8 @@ function TermLine({ entry }: { entry: LogEntry }) {
     entry.source === 'company' ? { text: 'CO', color: 'var(--accent2)' } :
     entry.source === 'website' ? { text: 'WB', color: 'var(--accent3)' } :
     entry.source === 'sheet'   ? { text: 'SH', color: 'var(--accent3)' } :
+    entry.source === 'like'    ? { text: 'LK', color: 'var(--accent2)' } :
+    entry.source === 'comment' ? { text: 'CM', color: 'var(--accent2)' } :
                                  { text: '--', color: 'var(--dim)' }
   const pfxColor = entry.level === 'error' ? 'var(--danger)' : entry.level === 'warn' ? 'var(--warn)' : 'var(--dim)'
   return (
@@ -586,6 +685,134 @@ function TermLine({ entry }: { entry: LogEntry }) {
       <span style={{ color: pfxColor, flexShrink: 0 }}>{time}</span>
       <span style={{ color: src.color, flexShrink: 0, fontWeight: 700 }}>{src.text}</span>
       <span style={{ color: levelColor, overflow: 'hidden', wordBreak: 'break-all' as const, whiteSpace: 'pre-wrap' as const }}>{entry.text}</span>
+    </div>
+  )
+}
+
+function AutoLikeModal({ items, selected, onToggle, delayBase, onDelayBaseChange, delayJitter, onDelayJitterChange, onCancel, onSubmit }: {
+  items: LikeableItem[]
+  selected: Record<string, boolean>
+  onToggle: (key: string) => void
+  delayBase: string
+  onDelayBaseChange: (v: string) => void
+  delayJitter: string
+  onDelayJitterChange: (v: string) => void
+  onCancel: () => void
+  onSubmit: () => void
+}) {
+  // Group items by user
+  const grouped = items.reduce((acc, item) => {
+    const key = item.entityUrn || item.name || 'Unknown'
+    if (!acc[key]) acc[key] = []
+    acc[key].push(item)
+    return acc
+  }, {} as Record<string, LikeableItem[]>)
+
+  // Count selected users
+  const selectedCount = Object.keys(grouped).filter(key => selected[key]).length
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 100, display: 'flex', flexDirection: 'column' }}>
+      <div style={{ background: 'var(--bg)', margin: 10, borderRadius: 8, border: '1px solid var(--border)', flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 12 }}>
+          Chọn user để LIKE ({selectedCount}/{Object.keys(grouped).length})
+        </div>
+        <div style={{ flex: 1, overflowY: 'auto' as const, padding: '6px 12px' }}>
+          {Object.keys(grouped).length === 0 && (
+            <div style={{ color: 'var(--dim)', fontSize: 12, padding: '10px 0' }}>Không tìm thấy bài viết nào có thể like.</div>
+          )}
+          {Object.entries(grouped).map(([key, posts]) => {
+            const displayName = posts[0].name || posts[0].entityUrn.slice(0, 30) || 'Unknown User'
+            return (
+              <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={!!selected[key]} onChange={() => onToggle(key)} style={{ marginTop: 0, flexShrink: 0 }} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ color: 'var(--text)', fontSize: 12, fontWeight: 600, marginBottom: 2 }}>{displayName}</div>
+                  <div style={{ color: 'var(--dim)', fontSize: 10 }}>{posts.length} bài viết</div>
+                </div>
+              </label>
+            )
+          })}
+        </div>
+        <div style={{ padding: 10, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <span style={{ fontSize: 10, color: 'var(--dim)' }}>DELAY CƠ BẢN (GIÂY)</span>
+              <input value={delayBase} onChange={e => onDelayBaseChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <span style={{ fontSize: 10, color: 'var(--dim)' }}>RANDOM THÊM TỐI ĐA (GIÂY)</span>
+              <input value={delayJitter} onChange={e => onDelayJitterChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button onClick={onCancel} style={{ flex: 1 }}>HỦY</button>
+            <button onClick={onSubmit} disabled={selectedCount === 0} style={{ flex: 2, fontWeight: 700 }}>
+              SUBMIT — LIKE {selectedCount} BÀI
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function AutoCommentModal({ items, selected, onToggle, delayBase, onDelayBaseChange, delayJitter, onDelayJitterChange, onCancel, onSubmit }: {
+  items: LikeableItem[]
+  selected: Record<number, boolean>
+  onToggle: (i: number) => void
+  delayBase: string
+  onDelayBaseChange: (v: string) => void
+  delayJitter: string
+  onDelayJitterChange: (v: string) => void
+  onCancel: () => void
+  onSubmit: () => void
+}) {
+  const selectedCount = items.filter((_, i) => selected[i]).length
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 100, display: 'flex', flexDirection: 'column' }}>
+      <div style={{ background: 'var(--bg)', margin: 10, borderRadius: 8, border: '1px solid var(--border)', flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)', fontWeight: 700, fontSize: 12 }}>
+          Chọn bài viết để COMMENT "i like it" ({selectedCount}/{items.length})
+        </div>
+        <div style={{ flex: 1, overflowY: 'auto' as const, padding: '6px 12px' }}>
+          {items.length === 0 && (
+            <div style={{ color: 'var(--dim)', fontSize: 12, padding: '10px 0' }}>Không tìm thấy bài viết nào có thể comment.</div>
+          )}
+          {items.map((item, i) => (
+            <label key={i} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', padding: '6px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer', fontSize: 11 }}>
+              <input type="checkbox" checked={!!selected[i]} onChange={() => onToggle(i)} style={{ marginTop: 2 }} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                {item.name && <div style={{ color: 'var(--text)', fontSize: 11, fontWeight: 600, marginBottom: 2 }}>{item.name}</div>}
+                <div style={{ color: 'var(--dim)', fontSize: 10 }}>row #{item.rowIndex} · activityId={item.activityId}</div>
+                <div style={{ wordBreak: 'break-word' as const }}>{item.snippet}</div>
+                <a href={item.url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent3)', fontSize: 10 }}>{item.url}</a>
+              </div>
+            </label>
+          ))}
+        </div>
+        <div style={{ padding: 10, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ fontSize: 10, color: 'var(--warn)', marginBottom: 4 }}>
+            ⚠️ Comment text hardcode: "i like it"
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <span style={{ fontSize: 10, color: 'var(--dim)' }}>DELAY CƠ BẢN (GIÂY)</span>
+              <input value={delayBase} onChange={e => onDelayBaseChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <span style={{ fontSize: 10, color: 'var(--dim)' }}>RANDOM THÊM TỐI ĐA (GIÂY)</span>
+              <input value={delayJitter} onChange={e => onDelayJitterChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button onClick={onCancel} style={{ flex: 1 }}>HỦY</button>
+            <button onClick={onSubmit} disabled={selectedCount === 0} style={{ flex: 2, fontWeight: 700 }}>
+              SUBMIT — COMMENT {selectedCount} BÀI
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
