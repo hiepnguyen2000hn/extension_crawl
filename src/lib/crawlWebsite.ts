@@ -1,4 +1,4 @@
-const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:3006'
+const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://10.1.4.200:3006'
 
 export interface CrawlUrlResult {
   ok: boolean
@@ -32,12 +32,12 @@ export async function checkServer(): Promise<boolean> {
 }
 
 /** Crawl 1 URL — gọi POST /crawl */
-export async function crawlUrl(url: string): Promise<CrawlUrlResult> {
+export async function crawlUrl(url: string, signal?: AbortSignal): Promise<CrawlUrlResult> {
   const res = await fetch(`${API_URL}/crawl`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
-    signal: AbortSignal.timeout(60_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
   })
   return res.json() as Promise<CrawlUrlResult>
 }

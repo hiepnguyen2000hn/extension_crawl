@@ -1,5 +1,5 @@
 // Background Service Worker — Crawl Linked
-import { readPostUrls } from '../lib/directSheet'
+import { readPostUrls, readLikeableItems, readConnectRows, writeSheetCells } from '../lib/directSheet'
 
 // ── Side Panel: click icon → mở panel bên phải ───────────────────────────────
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {})
@@ -18,6 +18,31 @@ chrome.webRequest.onBeforeRequest.addListener(
   []
 )
 
+// ── Bắt header thật từ traffic LinkedIn (không tự bịa/hardcode) ───────────────
+// Các header như x-li-page-instance, x-li-track, x-li-lang, x-restli-protocol-
+// version gắn với phiên render trang thật của LinkedIn — thay vì hardcode giá
+// trị tĩnh, "nghe lén" (không chặn, chỉ quan sát) request thật mà chính trang
+// LinkedIn tự gửi để lấy đúng giá trị đang dùng thật cho tab đó.
+const TRACKED_LI_HEADERS = ['x-li-page-instance', 'x-li-track', 'x-li-lang', 'x-restli-protocol-version']
+const liTrackHeadersByTab = new Map<number, { headers: Record<string, string>; capturedAt: number }>()
+
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0 || !details.requestHeaders) return
+    const prev = liTrackHeadersByTab.get(details.tabId)?.headers ?? {}
+    const found: Record<string, string> = { ...prev }
+    let hasAny = false
+    for (const h of details.requestHeaders) {
+      const name = h.name.toLowerCase()
+      if (TRACKED_LI_HEADERS.includes(name) && h.value) { found[name] = h.value; hasAny = true }
+    }
+    if (!hasAny) return
+    liTrackHeadersByTab.set(details.tabId, { headers: found, capturedAt: Date.now() })
+  },
+  { urls: ['https://www.linkedin.com/*'] },
+  ['requestHeaders'],
+)
+
 // ── Enrich Sheet SSE (runs in background, survives popup close) ───────────────
 let enrichController: AbortController | null = null
 
@@ -27,6 +52,15 @@ type SheetPayload = {
   limit: number | null
   col_linkedin?: string
   col_name?: string
+  cookies?: Array<{ name: string; value: string }>
+}
+
+async function _getLinkedInCookies(): Promise<Array<{ name: string; value: string }>> {
+  return new Promise((resolve) => {
+    chrome.cookies.getAll({ domain: '.linkedin.com' }, (cookies) => {
+      resolve(cookies.map(c => ({ name: c.name, value: c.value })))
+    })
+  })
 }
 
 async function startSheetJob(endpoint: string, payload: SheetPayload) {
@@ -47,11 +81,14 @@ async function _runSSE(endpoint: string, payload: SheetPayload) {
   const apiUrl = await _getApiUrl()
   const IDLE_MS = 90_000
 
+  const cookies = payload.cookies ?? await _getLinkedInCookies()
+  const body = { ...payload, cookies }
+
   try {
     const res = await fetch(`${apiUrl}/${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
       signal: enrichController.signal,
     })
 
@@ -118,7 +155,7 @@ function _broadcastEnrich(msg: object) {
 
 async function _getApiUrl(): Promise<string> {
   const data = await chrome.storage.local.get(['apiUrl'])
-  return (data.apiUrl as string | undefined) ?? (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:3006'
+  return (data.apiUrl as string | undefined) ?? (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://10.1.4.200:3006'
 }
 
 // ── LinkedIn via Chrome Tab (Chrome handles auth automatically) ───────────────
@@ -173,6 +210,9 @@ async function startLinkedInViaTab(payload: SheetPayload) {
   }
 
   try {
+    const cookies = payload.cookies ?? await _getLinkedInCookies()
+    log(`Collected ${cookies.length} LinkedIn cookies`)
+
     // 1. Lấy danh sách rows từ sheet
     const rowsRes = await fetch(`${apiUrl}/linkedin-rows`, {
       method: 'POST',
@@ -183,6 +223,7 @@ async function startLinkedInViaTab(payload: SheetPayload) {
         limit: payload.limit,
         col_linkedin: payload.col_linkedin ?? 'linkedUrl',
         col_name: payload.col_name ?? 'fullName',
+        cookies,
       }),
       signal: AbortSignal.timeout(30_000),
     })
@@ -311,7 +352,7 @@ async function runDirectSheetPreview(payload: DirectSheetPayload, kind: 'like' |
 }
 
 // ── Message handler ───────────────────────────────────────────────────────────
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'GET_NETWORK_LOG') {
     chrome.storage.session.get(['networkLog'], (result) => {
       sendResponse({ networkLog: result.networkLog ?? [] })
@@ -324,13 +365,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true })
   }
 
-  if (message.type === 'DOWNLOAD_CSV') {
-    const dataUrl = 'data:text/csv;charset=utf-8,' + encodeURIComponent(message.content as string)
-    chrome.downloads.download({ url: dataUrl, filename: message.filename as string, saveAs: false })
-    sendResponse({ ok: true })
-    return true
-  }
-
   if (message.type === 'GET_LATEST_URL') {
     chrome.storage.session.get(['networkLog'], (result) => {
       const log: chrome.webRequest.WebRequestDetails[] = result.networkLog ?? []
@@ -340,6 +374,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       )
       sendResponse({ url: match?.url ?? null })
     })
+    return true
+  }
+
+  if (message.type === 'GET_LI_TRACK_HEADERS') {
+    const tabId = sender.tab?.id
+    sendResponse(tabId !== undefined ? (liTrackHeadersByTab.get(tabId) ?? null) : null)
     return true
   }
 
@@ -362,9 +402,245 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true
   }
 
-  if (message.type === 'START_AUTO_LIKE') {
-    runDirectSheetPreview(message.payload, 'like', 'Auto Like').catch(console.error)
+  if (message.type === 'START_GEN_POST_COMMENT') {
+    startSheetJob('gen-post-comment', message.payload).catch(console.error)
     sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'AUTO_CONNECT_ROW_RESULT') {
+    const payload = message.payload as { spreadsheet_id: string; gid: number | null; index: number; ok: boolean }
+    ;(async () => {
+      try {
+        const cells = payload.ok
+          ? [
+              { header: 'Connect_Status', value: 'pending' },
+              { header: 'status_connect', value: 'TRUE' },
+            ]
+          : [{ header: 'status_connect', value: 'FALSE' }]
+        await writeSheetCells({
+          spreadsheetId: payload.spreadsheet_id,
+          gid: payload.gid,
+          rowIndex: payload.index,
+          cells,
+        })
+        sendResponse({ ok: true })
+      } catch (e) {
+        sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) })
+      }
+    })()
+    return true
+  }
+
+  if (message.type === 'START_AUTO_CONNECT') {
+    const p = message.payload as {
+      spreadsheet_id: string; gid?: number | null; limit?: number | null
+      col_linkedin?: string; col_message?: string
+      delay_base_ms?: number; delay_jitter_ms?: number
+    }
+
+    const broadcastLog = (text: string, level = 'info') =>
+      chrome.runtime.sendMessage({ type: 'LOG_ENTRY', level, source: 'sheet', text, ts: Date.now() }).catch(() => {})
+
+    const setEnrichStatus = async (status: 'running' | 'done' | 'error') => {
+      await chrome.storage.local.set({ enrichStatus: status })
+      chrome.runtime.sendMessage({ type: 'ENRICH_STATUS', status }).catch(() => {})
+    }
+
+    const runConnect = async () => {
+      await chrome.storage.local.set({ cancelAutoConnect: false })
+      await setEnrichStatus('running')
+
+      // [1/4] Đọc sheet
+      broadcastLog('  [1/4] Đọc Google Sheet…')
+      const rows = await readConnectRows({
+        spreadsheetId: p.spreadsheet_id,
+        gid: p.gid,
+        limit: p.limit,
+        colLinkedin: p.col_linkedin,
+        colMessage: p.col_message,
+      })
+      broadcastLog(`  [1/4] ✓ Đọc sheet xong — ${rows.length} dòng`)
+
+      // [2/4] Lọc target
+      const targets = rows.filter(r => r.entityUrn && r.connectStatus !== 'connected' && r.connectStatus !== 'pending')
+      broadcastLog(`  [2/4] ✓ Lọc xong — ${targets.length} cần connect, ${rows.length - targets.length} bỏ qua`)
+      if (!targets.length) { broadcastLog('  Không có dòng nào cần connect. Kết thúc.'); return }
+
+      // [3/4] Tìm tab LinkedIn để chạy fetch trong browser context
+      broadcastLog('  [3/4] Tìm tab LinkedIn…')
+      const liTabs = await new Promise<chrome.tabs.Tab[]>(res =>
+        chrome.tabs.query({ url: '*://*.linkedin.com/*' }, res)
+      )
+      const liTab = liTabs.find(t => t.id && t.url?.includes('linkedin.com') && t.status === 'complete')
+        ?? liTabs.find(t => t.id && t.url?.includes('linkedin.com'))
+      if (!liTab?.id) {
+        broadcastLog('✗ Không tìm thấy tab LinkedIn. Hãy mở linkedin.com trước.', 'error')
+        return
+      }
+      broadcastLog(`  [3/4] ✓ Tab: ${liTab.url?.slice(0, 60)}…`)
+
+      // [3/4 cont + 4/4] Chạy fetch trong tab LinkedIn (credentials: include tự gắn cookie)
+      type ConnectRow = { index: number; name: string; entityUrn: string; message: string }
+      type ConnectResult = { ok: boolean; sentCount: number; logs: Array<{ text: string; level: string }> }
+
+      const delayBaseMs = p.delay_base_ms ?? 10000
+      const delayJitterMs = p.delay_jitter_ms ?? 10000
+
+      const results = await new Promise<ConnectResult>((resolve) => {
+        chrome.scripting.executeScript<[ConnectRow[], string, number | null, number, number], Promise<ConnectResult>>({
+          target: { tabId: liTab.id!, frameIds: [0] },
+          func: async (rows, spreadsheetId, gid, delayBase, delayJitter) => {
+            const CONNECT_URL = 'https://www.linkedin.com/voyager/api/voyagerRelationshipsDashMemberRelationships?action=verifyQuotaAndCreateV2&decorationId=com.linkedin.voyager.dash.deco.relationships.InvitationCreationResultWithInvitee-2'
+            const logs: Array<{ text: string; level: string }> = []
+            const log = (text: string, level = 'info') => logs.push({ text, level })
+
+            // Lấy session từ cookie của tab
+            const cookieMap = Object.fromEntries(
+              document.cookie.split('; ').map(c => { const [k, ...v] = c.split('='); return [k.trim(), v.join('=')] })
+            )
+            const jsessionid = cookieMap['JSESSIONID']?.replace(/"/g, '')
+            if (!jsessionid) { log('✗ Không tìm thấy JSESSIONID', 'error'); return { ok: false, sentCount: 0, logs } }
+            log(`  [3/4] ✓ Session OK — csrf=${jsessionid.slice(0, 8)}…`)
+
+            const headers: Record<string, string> = {
+              'accept': 'application/vnd.linkedin.normalized+json+2.1',
+              'content-type': 'application/json; charset=UTF-8',
+              'csrf-token': jsessionid,
+              'x-li-lang': 'en_US',
+              'x-restli-protocol-version': '2.0.0',
+              'x-li-track': JSON.stringify({ clientVersion: '1.13.45251', mpVersion: '1.13.45251', osName: 'web', timezoneOffset: 7, timezone: 'Asia/Saigon', deviceFormFactor: 'DESKTOP', mpName: 'voyager-web', displayDensity: 1, displayWidth: 1920, displayHeight: 1080 }),
+            }
+
+            // Parse entityUrn → fsd_profile urn
+            // Input:  urn:li:fs_salesProfile:(ACwAAB697pw...,NAME_SEARCH,xxx)
+            // Output: urn:li:fsd_profile:ACwAAB697pw...
+            const parseProfileUrn = (raw: string): string | null => {
+              // Nếu đã là fsd_profile
+              if (raw.startsWith('urn:li:fsd_profile:')) return raw
+              // Trích ID từ fs_salesProfile:(ID,...)
+              const m = raw.match(/\(([^,)]+)/)
+              return m ? `urn:li:fsd_profile:${m[1]}` : null
+            }
+
+            let sentCount = 0
+
+            for (let i = 0; i < rows.length; i++) {
+              const cancelled = await chrome.storage.local.get('cancelAutoConnect')
+              if (cancelled.cancelAutoConnect) { log(`⏹ Đã hủy — dừng trước [${i + 1}/${rows.length}]`); break }
+
+              const row = rows[i]
+              const msg = row.message?.trim() ?? ''
+              const memberProfileUrn = parseProfileUrn(row.entityUrn)
+
+              if (!memberProfileUrn) {
+                log(`  [${i + 1}/${rows.length}] ✗ Không parse được entityUrn: ${row.entityUrn}`, 'warn')
+                continue
+              }
+
+              log(`  [${i + 1}/${rows.length}] ${row.name || row.entityUrn}${msg ? ' + message' : ''}`)
+              log(`    → POST ${CONNECT_URL.split('?')[0]}`)
+              log(`    → memberProfile: ${memberProfileUrn}${msg ? ` | customMessage: "${msg.slice(0, 40)}…"` : ''}`)
+
+              const body: Record<string, unknown> = {
+                invitee: { inviteeUnion: { memberProfile: memberProfileUrn } },
+              }
+              if (msg) body['customMessage'] = msg
+
+              let rowOk = false
+              try {
+                const res = await fetch(CONNECT_URL, {
+                  method: 'POST',
+                  headers,
+                  credentials: 'include',
+                  body: JSON.stringify(body),
+                })
+                if (res.ok || res.status === 201) {
+                  log(`    ✓ OK (HTTP ${res.status}) — lời mời đã gửi`)
+                  rowOk = true
+                  sentCount++
+                } else {
+                  const errBody = await res.text().catch(() => '')
+                  log(`    ✗ HTTP ${res.status} — ${errBody.slice(0, 200)}`, 'warn')
+                }
+              } catch (e) {
+                log(`    ✗ ${e instanceof Error ? e.message : String(e)}`, 'error')
+              }
+
+              // Ghi sheet ngay cho dòng này (status_connect = TRUE/FALSE)
+              try {
+                const wr = await chrome.runtime.sendMessage({
+                  type: 'AUTO_CONNECT_ROW_RESULT',
+                  payload: { spreadsheet_id: spreadsheetId, gid, index: row.index, ok: rowOk },
+                })
+                if (wr?.ok) {
+                  log(`    ✓ Sheet đã cập nhật (status_connect=${rowOk ? 'TRUE' : 'FALSE'})`)
+                } else {
+                  log(`    ✗ Ghi sheet lỗi: ${wr?.error ?? `HTTP ${wr?.status}`}`, 'warn')
+                }
+              } catch (e) {
+                log(`    ✗ Ghi sheet lỗi: ${e instanceof Error ? e.message : String(e)}`, 'warn')
+              }
+
+              if (i < rows.length - 1) {
+                const wait = delayBase + Math.floor(Math.random() * (delayJitter + 1))
+                log(`    ⏱ Chờ ${(wait / 1000).toFixed(1)}s trước lần tiếp theo…`)
+                await new Promise(r => setTimeout(r, wait))
+              }
+            }
+
+            return { ok: true, sentCount, logs }
+          },
+          args: [targets as ConnectRow[], p.spreadsheet_id, p.gid ?? null, delayBaseMs, delayJitterMs],
+        }, ([result]) => {
+          if (chrome.runtime.lastError || !result?.result) {
+            resolve({ ok: false, sentCount: 0, logs: [{ text: `✗ executeScript lỗi: ${chrome.runtime.lastError?.message ?? 'no result'}`, level: 'error' }] })
+          } else {
+            resolve(result.result)
+          }
+        })
+      })
+
+      // Broadcast tất cả logs từ tab về popup (mỗi dòng đã được ghi sheet ngay trong lúc chạy)
+      for (const l of results.logs) broadcastLog(l.text, l.level)
+
+      broadcastLog(`✓ Auto Connect hoàn tất — ${results.sentCount}/${targets.length} lời mời đã gửi`)
+    }
+
+    runConnect()
+      .then(() => setEnrichStatus('done'))
+      .catch((e: unknown) => {
+        broadcastLog(`✗ ${e instanceof Error ? e.message : String(e)}`, 'error')
+        setEnrichStatus('error').catch(() => {})
+      })
+
+    sendResponse({ ok: true, started: true })
+    return true
+  }
+
+  if (message.type === 'START_AUTO_MESSAGE') {
+    // Forward qua LinkedIn tab (giữ nguyên flow cũ cho Auto Message)
+    chrome.tabs.query({ url: '*://*.linkedin.com/*' }, (tabs) => {
+      const tab = tabs.find(t => t.id !== undefined)
+      if (!tab?.id) { sendResponse({ ok: false, error: 'Không tìm thấy tab LinkedIn nào đang mở' }); return }
+      const tabId = tab.id
+      const doSend = () => {
+        chrome.tabs.sendMessage(tabId, message, { frameId: 0 }, () => {
+          if (chrome.runtime.lastError) sendResponse({ ok: false, error: chrome.runtime.lastError.message })
+          else sendResponse({ ok: true, started: true })
+        })
+      }
+      chrome.scripting.executeScript({ target: { tabId }, files: ['content/content.js'] }, () => {
+        void chrome.runtime.lastError; doSend()
+      })
+    })
+    return true
+  }
+
+  if (message.type === 'START_AUTO_LIKE_FETCH') {
+    readLikeableItems({ spreadsheetId: message.payload.spreadsheet_id, gid: message.payload.gid })
+      .then(items => sendResponse({ ok: true, items }))
+      .catch((e: unknown) => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }))
     return true
   }
 
@@ -382,6 +658,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         logs: data.enrichLogs ?? [],
       })
     })
+    return true
+  }
+
+  if (message.type === 'CANCEL_AUTO_CONNECT') {
+    chrome.storage.local.set({ cancelAutoConnect: true })
+    sendResponse({ ok: true })
     return true
   }
 

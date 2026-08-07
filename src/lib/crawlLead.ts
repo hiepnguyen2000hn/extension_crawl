@@ -202,10 +202,6 @@ export function buildCSV<T extends object>(rows: T[]): string {
   return '\uFEFF' + heads.join(',') + '\n' + lines.join('\n')
 }
 
-export function sendDownload(csv: string, filename: string): void {
-  chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV', content: csv, filename })
-}
-
 export function exportCSV(leads: MappedLead[]): void {
   if (!leads.length) return
   const csv      = buildCSV(leads)
@@ -217,7 +213,7 @@ export function exportCSV(leads: MappedLead[]): void {
 
 type ProgressCallback = (p: CrawlProgress) => void
 
-export async function fetchAllLeads(onProgress: ProgressCallback): Promise<MappedLead[]> {
+export async function fetchAllLeads(onProgress: ProgressCallback, isCancelled: () => boolean = () => false): Promise<MappedLead[]> {
   const session = getSessionFromBrowser()
   const query   = await findLatestLeadSearchQuery()
 
@@ -251,6 +247,7 @@ export async function fetchAllLeads(onProgress: ProgressCallback): Promise<Mappe
     onProgress({ type: 'CRAWL_LEAD_PROGRESS', phase: 'fetch', fetched: allResults.length, total: totalFound })
 
     if (elements.length === 0 || allResults.length >= totalFound) break
+    if (isCancelled()) break
     start += COUNT
     await new Promise(r => setTimeout(r, 1000))
   }
@@ -259,6 +256,7 @@ export async function fetchAllLeads(onProgress: ProgressCallback): Promise<Mappe
 
   // ── Phase 2: enrich flagship URL + email + phone ─────────────────────────
   for (let i = 0; i < allResults.length; i++) {
+    if (isCancelled()) break
     const el = allResults[i]
     if (el.entityUrn) {
       const profile = await fetchFlagshipProfile(el.entityUrn, session)
@@ -275,7 +273,12 @@ export async function fetchAllLeads(onProgress: ProgressCallback): Promise<Mappe
 
   const mapped = allResults.map((el, i) => mapLead(el, i))
   exportCSV(mapped)
-  onProgress({ type: 'CRAWL_LEAD_PROGRESS', phase: 'done', total: mapped.length })
-  LOG(`✓ ${mapped.length} exported`)
+  if (isCancelled()) {
+    onProgress({ type: 'CRAWL_LEAD_PROGRESS', phase: 'cancelled', total: mapped.length })
+    LOG(`⏹ Đã hủy — ${mapped.length} exported`)
+  } else {
+    onProgress({ type: 'CRAWL_LEAD_PROGRESS', phase: 'done', total: mapped.length })
+    LOG(`✓ ${mapped.length} exported`)
+  }
   return mapped
 }

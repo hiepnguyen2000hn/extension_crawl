@@ -10,7 +10,26 @@
       "Bash(git add *)",
       "Bash(git commit -m ' *)",
       "Bash(npx tsc *)",
-      "Bash(npm run *)"
+      "Bash(npm run *)",
+      "Bash(git commit *)",
+      "Bash(git push *)",
+      "Read(//home/hiepnv/.claude/plugins/cache/claude-plugins-official/superpowers/6.1.1/skills/subagent-driven-development/scripts/**)",
+      "Bash(./task-brief /home/hiepnv/code/extension_crawl/docs/superpowers/plans/2026-07-07-auto-like-by-user.md 1)",
+      "Bash(/home/hiepnv/.claude/plugins/cache/claude-plugins-official/superpowers/6.1.1/skills/subagent-driven-development/scripts/task-brief *)",
+      "Bash(/home/hiepnv/.claude/plugins/cache/claude-plugins-official/superpowers/6.1.1/skills/subagent-driven-development/scripts/review-package 4fa3f78 *)",
+      "Bash(/home/hiepnv/.claude/plugins/cache/claude-plugins-official/superpowers/6.1.1/skills/subagent-driven-development/scripts/review-package 3feea29 *)",
+      "Bash(/home/hiepnv/.claude/plugins/cache/claude-plugins-official/superpowers/6.1.1/skills/subagent-driven-development/scripts/review-package 9e89fdf *)",
+      "mcp__chrome-devtools__new_page",
+      "Bash(xargs ls -la)",
+      "Bash(python3 -c ' *)",
+      "mcp__chrome-devtools__list_pages",
+      "Bash(grep *)",
+      "Bash(git stash *)",
+      "Bash(npx vite *)",
+      "Bash(sudo -n ufw status)",
+      "Bash(sudo ufw allow 3006/tcp)",
+      "Bash(sudo ufw status)",
+      "Read(//home/hiepnv/code/py-linked-crawl/**)"
     ]
   }
 }

@@ -69,7 +69,7 @@ export interface MappedLead {
 
 export interface CrawlProgress {
   type: 'CRAWL_LEAD_PROGRESS'
-  phase: 'fetch' | 'enrich' | 'done' | 'error'
+  phase: 'fetch' | 'enrich' | 'done' | 'error' | 'cancelled'
   fetched?: number
   total?: number
   current?: number
@@ -167,7 +167,7 @@ export interface MappedCompany extends RawCompany {
 
 export interface CompanyCrawlProgress {
   type: 'CRAWL_COMPANY_PROGRESS'
-  phase: 'fetch' | 'enrich' | 'done' | 'error'
+  phase: 'fetch' | 'enrich' | 'done' | 'error' | 'cancelled'
   fetched?: number
   total?: number
   current?: number

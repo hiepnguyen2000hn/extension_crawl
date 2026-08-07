@@ -161,7 +161,8 @@ type ProgressCallback = (p: CompanyCrawlProgress) => void
 export async function fetchAllCompanies(
   onProgress: ProgressCallback,
   startIdx?: number,
-  endIdx?: number
+  endIdx?: number,
+  isCancelled: () => boolean = () => false
 ): Promise<RawCompany[]> {
   if (startIdx !== undefined && endIdx !== undefined && startIdx >= endIdx)
     throw new Error('startIdx must be < endIdx')
@@ -212,6 +213,7 @@ export async function fetchAllCompanies(
     if (elements.length === 0) break
     if (endIdx !== undefined && (start + COUNT) >= endIdx) break
     if (allResults[allResults.length - 1]._absIndex! >= totalFound - 1) break
+    if (isCancelled()) break
 
     start += COUNT
     await new Promise(r => setTimeout(r, 1000))
@@ -228,6 +230,7 @@ export async function fetchAllCompanies(
   // ── Phase 2: enrich detail ────────────────────────────────────────────────
   const enriched: RawCompany[] = []
   for (let i = 0; i < finalResults.length; i++) {
+    if (isCancelled()) break
     const el        = finalResults[i]
     const base      = mapCompany(el)
     const companyId = el.entityUrn?.split(':').pop()
@@ -249,7 +252,12 @@ export async function fetchAllCompanies(
   LOG(`raw companies saved to storage (${enriched.length})`)
 
   exportRawCSV(enriched)
-  onProgress({ type: 'CRAWL_COMPANY_PROGRESS', phase: 'done', total: enriched.length })
-  LOG(`✓ ${enriched.length} exported (raw, no score)`)
+  if (isCancelled()) {
+    onProgress({ type: 'CRAWL_COMPANY_PROGRESS', phase: 'cancelled', total: enriched.length })
+    LOG(`⏹ Đã hủy — ${enriched.length} exported (raw, no score)`)
+  } else {
+    onProgress({ type: 'CRAWL_COMPANY_PROGRESS', phase: 'done', total: enriched.length })
+    LOG(`✓ ${enriched.length} exported (raw, no score)`)
+  }
   return enriched
 }

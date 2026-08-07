@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Crawl Linked",
-  "version": "1.1.8",
+  "version": "1.2.8",
   "description": "Crawl network requests and localStorage from any page",
   "action": {
     "default_title": "Crawl Linked"

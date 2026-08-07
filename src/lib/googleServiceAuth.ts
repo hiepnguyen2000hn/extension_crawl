@@ -8,7 +8,7 @@ interface TokenCache {
   expiresAt: number // epoch seconds
 }
 
-let cache: TokenCache | null = null
+const cacheByScope = new Map<string, TokenCache>()
 
 function base64url(bytes: ArrayBuffer | string): string {
   const bin = typeof bytes === 'string'
@@ -55,10 +55,12 @@ async function signJwt(scopes: string[]): Promise<string> {
   return `${signingInput}.${base64url(signature)}`
 }
 
-/** Lấy access token (cache tới khi gần hết hạn, tự refresh). */
+/** Lấy access token (cache theo bộ scope, tới khi gần hết hạn thì tự refresh). */
 export async function getAccessToken(scopes: string[]): Promise<string> {
+  const scopeKey = [...scopes].sort().join(' ')
   const now = Math.floor(Date.now() / 1000)
-  if (cache && cache.expiresAt - 60 > now) return cache.accessToken
+  const cached = cacheByScope.get(scopeKey)
+  if (cached && cached.expiresAt - 60 > now) return cached.accessToken
 
   const jwt = await signJwt(scopes)
   const res = await fetch(credential.token_uri, {
@@ -74,6 +76,7 @@ export async function getAccessToken(scopes: string[]): Promise<string> {
     throw new Error(`Google token exchange failed: HTTP ${res.status} — ${body.slice(0, 200)}`)
   }
   const data = await res.json() as { access_token: string; expires_in: number }
-  cache = { accessToken: data.access_token, expiresAt: now + data.expires_in }
-  return cache.accessToken
+  const entry: TokenCache = { accessToken: data.access_token, expiresAt: now + data.expires_in }
+  cacheByScope.set(scopeKey, entry)
+  return entry.accessToken
 }
