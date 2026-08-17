@@ -5,9 +5,7 @@ import { checkServer, crawlUrl, type CrawlUrlResult } from '../lib/crawlWebsite'
 import type { LikeableItem } from '../lib/directSheet'
 
 type BtnStatus = 'idle' | 'fetching' | 'enriching' | 'done' | 'error' | 'cancelled'
-type AppTab = 'linkedin' | 'website' | 'sheet'
-type SheetMode = 'enrich' | 'linkedin' | 'auto' | 'genmsg'
-type AutoAction = 'message' | 'connect'
+type AppTab = 'crawl' | 'automate' | 'generate'
 
 interface ProgressState {
   phase: 'fetch' | 'enrich' | 'done' | 'error'
@@ -17,10 +15,6 @@ interface ProgressState {
 const DEFAULT_PROGRESS: ProgressState = { phase: 'fetch', fetched: 0, total: 0, current: 0 }
 const MAX_LOGS = 200
 
-// Blob + object URL — không dùng data: URL qua background nữa vì với file lớn
-// (vài trăm KB+) chrome.downloads.download() với data: URL fail âm thầm, không
-// báo lastError (khác hẳn khi test với file nhỏ). Blob URL tạo ở popup (có DOM)
-// không bị giới hạn kích thước này.
 function downloadCsv(content: string, filename: string) {
   const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -31,6 +25,43 @@ function downloadCsv(content: string, filename: string) {
 
 type IncomingMsg = CrawlProgress | CrawlResult | CompanyCrawlProgress | CompanyCrawlResult | LogEntry | CrawlCSVReady
 
+// ── Flow definitions ──────────────────────────────────────────────────────────
+interface FlowDef {
+  title: string; color: string; steps: string[]
+  patterns?: RegExp[]; source?: string
+}
+const FLOWS: Record<string, FlowDef> = {
+  lead:       { title: 'CRAWL LEAD',       color: 'var(--accent)',  steps: ['Fetch\nPages', 'Enrich\nLeads',     'Export\nCSV'] },
+  company:    { title: 'CRAWL COMPANY',    color: 'var(--accent2)', steps: ['Fetch\nPages', 'Enrich\nCompanies', 'Export\nCSV'] },
+  connect:    { title: 'AUTO CONNECT',     color: 'var(--accent)',  steps: ['Read\nSheet', 'Filter\nTargets', 'Get\nSession', 'Send\nInvites', 'Write\nBack'],
+    source: 'sheet', patterns: [/\[1\/4\]/, /\[2\/4\]/, /Session OK/, /→ POST|HTTP 201|lời mời/, /\[4\/4\]|hoàn tất/] },
+  message:    { title: 'AUTO MESSAGE',     color: 'var(--accent2)', steps: ['Read\nSheet', 'Filter\nRows', 'Messaging', 'Done'],
+    source: 'sheet', patterns: [/loading rows/, /connected rows/, /Messaging|message sent/, /Auto Message done/] },
+  like:       { title: 'AUTO LIKE',        color: 'var(--accent)',  steps: ['Read\nSheet', 'Session\n& Headers', 'Like\nPosts', 'Done'],
+    source: 'like',    patterns: [/bài viết.*like/, /session ✓/, /Like →|SDUI|activityId/, /Auto Like done/] },
+  comment:    { title: 'AUTO COMMENT',     color: 'var(--accent2)', steps: ['Read\nSheet', 'Session\n& Headers', 'Post\nComments', 'Done'],
+    source: 'comment', patterns: [/bài viết.*comment/, /session ✓/, /Comment →|SDUI|activityId/, /Auto Comment done/] },
+  enrich:     { title: 'ENRICH COMPANY',   color: 'var(--accent3)', steps: ['Read\nSheet', 'Enrich\nData', 'Write\nBack'],
+    source: 'sheet', patterns: [/Enrich Company/, /enriching|processing/i, /hoàn tất|done/i] },
+  posts:      { title: 'CRAWL POSTS',      color: 'var(--accent3)', steps: ['Read\nSheet', 'Open\nChrome Tabs', 'Extract\nContent', 'Write\nBack'],
+    source: 'sheet', patterns: [/Found.*rows/, /Opening tab/, /Extracted|Post:/, /Done!/] },
+  genmsg:     { title: 'GEN CONNECT MSG',  color: 'var(--accent)',  steps: ['Read\nSheet', 'DeepSeek\nGenerate', 'Write\nBack'],
+    source: 'sheet', patterns: [/Gen Connect/, /generat/i, /done/i] },
+  gencomment: { title: 'GEN POST COMMENT', color: 'var(--accent2)', steps: ['Read\nSheet', 'DeepSeek\nGenerate', 'Write\nBack'],
+    source: 'sheet', patterns: [/Gen Comment/, /generat/i, /done/i] },
+}
+
+function detectStep(logs: LogEntry[], source: string, patterns: RegExp[]): number {
+  const relevant = logs.filter(l => l.source === source)
+  let step = 0
+  for (const log of relevant) {
+    for (let i = patterns.length - 1; i > step; i--) {
+      if (patterns[i].test(log.text)) { step = i; break }
+    }
+  }
+  return step
+}
+
 export default function App() {
   const manifest = chrome.runtime.getManifest()
 
@@ -38,7 +69,7 @@ export default function App() {
   const [tabId,  setTabId]  = useState<number | null>(null)
   const [tick,   setTick]   = useState(false)
 
-  // ── LinkedIn tab state ────────────────────────────────────────────────────
+  // ── LinkedIn / Crawl tab state ────────────────────────────────────────────
   const [leadStatus,    setLeadStatus]    = useState<BtnStatus>('idle')
   const [leadProgress,  setLeadProgress]  = useState<ProgressState>(DEFAULT_PROGRESS)
   const [companyStatus,   setCompanyStatus]   = useState<BtnStatus>('idle')
@@ -46,27 +77,29 @@ export default function App() {
   const [leadCsv,    setLeadCsv]    = useState<{ csv: string; filename: string } | null>(null)
   const [companyCsv, setCompanyCsv] = useState<{ csv: string; filename: string } | null>(null)
 
-  // ── Website tab state ─────────────────────────────────────────────────────
+  // ── Website state ─────────────────────────────────────────────────────────
   const [websiteUrl,    setWebsiteUrl]    = useState('')
   const [websiteStatus, setWebsiteStatus] = useState<BtnStatus>('idle')
   const [websiteResult, setWebsiteResult] = useState<CrawlUrlResult | null>(null)
 
-  // ── Sheet tab state ───────────────────────────────────────────────────────
-  const [sheetMode,     setSheetMode]     = useState<SheetMode>('enrich')
+  // ── Sheet shared state ────────────────────────────────────────────────────
   const [sheetPasteUrl, setSheetPasteUrl] = useState('')
   const [sheetId,       setSheetId]       = useState('')
   const [sheetGid,      setSheetGid]      = useState('')
   const [rowLimit,      setRowLimit]      = useState('15')
   const [colLinkedin,   setColLinkedin]   = useState('linkedUrl')
+
+  // ── Generate tab state ────────────────────────────────────────────────────
   const [sheetStatus,   setSheetStatus]   = useState<BtnStatus>('idle')
-  const [autoAction,      setAutoAction]      = useState<AutoAction>('connect')
-  const [messageTemplate, setMessageTemplate] = useState('')
-  const [colMessage,       setColMessage]       = useState('connectMsg')
-  const [connectDelayBase,   setConnectDelayBase]   = useState('10')
-  const [connectDelayJitter, setConnectDelayJitter] = useState('10')
-  const [autoStatus,      setAutoStatus]      = useState<BtnStatus>('idle')
   const [genMsgRegen,     setGenMsgRegen]     = useState(false)
   const [genCommentRegen, setGenCommentRegen] = useState(false)
+
+  // ── Automate tab state ────────────────────────────────────────────────────
+  const [autoStatus,      setAutoStatus]      = useState<BtnStatus>('idle')
+  const [colMessage,       setColMessage]       = useState('connectMsg')
+  const [messageTemplate, setMessageTemplate] = useState('')
+  const [connectDelayBase,   setConnectDelayBase]   = useState('10')
+  const [connectDelayJitter, setConnectDelayJitter] = useState('10')
   const [likeStatus,      setLikeStatus]      = useState<BtnStatus>('idle')
   const [commentStatus,   setCommentStatus]   = useState<BtnStatus>('idle')
   const [likeModalOpen,   setLikeModalOpen]   = useState(false)
@@ -81,9 +114,11 @@ export default function App() {
   const [commentDelayJitter, setCommentDelayJitter] = useState('120')
 
   // ── UI state ──────────────────────────────────────────────────────────────
-  const [activeTab,  setActiveTab]  = useState<AppTab>('linkedin')
+  const [activeTab,  setActiveTab]  = useState<AppTab>('crawl')
+  const [automateView, setAutomateView] = useState<'grid' | 'connect' | 'message' | 'like' | 'comment'>('grid')
+  const [generateView, setGenerateView] = useState<'grid' | 'enrich' | 'posts' | 'genmsg' | 'gencomment'>('grid')
   const [logs, setLogs]             = useState<LogEntry[]>([])
-  const [termOpen, setTermOpen]     = useState(true)
+  const [termOpen, setTermOpen]     = useState(false)
   const logEndRef = useRef<HTMLDivElement>(null)
 
   const pushLog = useCallback((entry: Omit<LogEntry, 'type'>) => {
@@ -93,11 +128,11 @@ export default function App() {
     })
   }, [])
 
-  // ── Persist inputs + restore on open ─────────────────────────────────────
+  // ── Persist inputs ────────────────────────────────────────────────────────
   useEffect(() => {
     chrome.storage.local.get(
       ['activeTab', 'websiteUrl', 'sheetPasteUrl', 'sheetId', 'sheetGid',
-       'rowLimit', 'sheetMode', 'colLinkedin', 'savedLogs'],
+       'rowLimit', 'colLinkedin', 'savedLogs'],
       (d) => {
         if (d.activeTab)    setActiveTab(d.activeTab as AppTab)
         if (d.websiteUrl)   setWebsiteUrl(d.websiteUrl)
@@ -105,12 +140,10 @@ export default function App() {
         if (d.sheetId)      setSheetId(d.sheetId)
         if (d.sheetGid)     setSheetGid(d.sheetGid)
         if (d.rowLimit)     setRowLimit(d.rowLimit)
-        if (d.sheetMode)    setSheetMode(d.sheetMode as SheetMode)
         if (d.colLinkedin)  setColLinkedin(d.colLinkedin)
         if (d.savedLogs)    setLogs(d.savedLogs)
       }
     )
-    // sync enrich state từ background
     chrome.runtime.sendMessage({ type: 'GET_ENRICH_STATE' }, (res) => {
       if (!res) return
       const status = res.status === 'running' ? 'fetching' : res.status
@@ -131,23 +164,22 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    chrome.storage.local.set({ activeTab, websiteUrl, sheetPasteUrl, sheetId, sheetGid, rowLimit, sheetMode, colLinkedin })
-  }, [activeTab, websiteUrl, sheetPasteUrl, sheetId, sheetGid, rowLimit, sheetMode, colLinkedin])
+    chrome.storage.local.set({ activeTab, websiteUrl, sheetPasteUrl, sheetId, sheetGid, rowLimit, colLinkedin })
+  }, [activeTab, websiteUrl, sheetPasteUrl, sheetId, sheetGid, rowLimit, colLinkedin])
 
   useEffect(() => {
     if (logs.length === 0) return
     chrome.storage.local.set({ savedLogs: logs.slice(-50) })
   }, [logs])
 
-  // ── Notifications khi crawl xong ─────────────────────────────────────────
+  // ── Notifications ─────────────────────────────────────────────────────────
   const prevLead    = useRef<BtnStatus>('idle')
   const prevCompany = useRef<BtnStatus>('idle')
   const prevSheet   = useRef<BtnStatus>('idle')
 
   useEffect(() => {
-    const notify = (id: string, title: string, message: string) => {
+    const notify = (id: string, title: string, message: string) =>
       chrome.notifications.create(id, { type: 'basic', iconUrl: 'assets/icon128.png', title, message })
-    }
     if (prevLead.current !== leadStatus) {
       if (leadStatus === 'done')  notify('lead-done', 'Crawl Lead ✓', `Hoàn tất ${leadProgress.total} leads`)
       if (leadStatus === 'error') notify('lead-err',  'Crawl Lead ✗', 'Có lỗi xảy ra')
@@ -156,9 +188,8 @@ export default function App() {
   }, [leadStatus, leadProgress.total])
 
   useEffect(() => {
-    const notify = (id: string, title: string, message: string) => {
+    const notify = (id: string, title: string, message: string) =>
       chrome.notifications.create(id, { type: 'basic', iconUrl: 'assets/icon128.png', title, message })
-    }
     if (prevCompany.current !== companyStatus) {
       if (companyStatus === 'done')  notify('co-done', 'Crawl Company ✓', `Hoàn tất ${companyProgress.total} companies`)
       if (companyStatus === 'error') notify('co-err',  'Crawl Company ✗', 'Có lỗi xảy ra')
@@ -167,9 +198,8 @@ export default function App() {
   }, [companyStatus, companyProgress.total])
 
   useEffect(() => {
-    const notify = (id: string, title: string, message: string) => {
+    const notify = (id: string, title: string, message: string) =>
       chrome.notifications.create(id, { type: 'basic', iconUrl: 'assets/icon128.png', title, message })
-    }
     if (prevSheet.current !== sheetStatus) {
       if (sheetStatus === 'done')  notify('sheet-done', 'Sheet ✓', 'Crawl hoàn tất')
       if (sheetStatus === 'error') notify('sheet-err',  'Sheet ✗', 'Có lỗi xảy ra')
@@ -177,13 +207,11 @@ export default function App() {
     }
   }, [sheetStatus])
 
-  // ── Blink cursor ──────────────────────────────────────────────────────────
   useEffect(() => {
     const id = setInterval(() => setTick(t => !t), 530)
     return () => clearInterval(id)
   }, [])
 
-  // ── Active tab URL ────────────────────────────────────────────────────────
   useEffect(() => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const t = tabs[0]
@@ -191,14 +219,9 @@ export default function App() {
     })
   }, [])
 
-  // ── Auto-scroll terminal ──────────────────────────────────────────────────
+  useEffect(() => { logEndRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [logs])
+
   const termBodyRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [logs])
-
-  // Scroll về đầu khi chuyển tab
   useEffect(() => {
     if (termBodyRef.current) termBodyRef.current.scrollTop = 0
   }, [activeTab])
@@ -255,13 +278,7 @@ export default function App() {
   }, [pushLog])
 
   // ── sendToTab helper ──────────────────────────────────────────────────────
-  // Luôn truy vấn tab active tại thời điểm gọi thay vì dùng `tabId` đã lưu trong
-  // state — side panel tồn tại xuyên suốt khi user đổi/đóng tab, nên tabId lưu
-  // sẵn dễ bị stale (Chrome báo "No tab with id: ..." và message không tới nơi).
   const sendToTab = useCallback(async (message: object) => {
-    // Ưu tiên tab LinkedIn đang active; nếu tab active không phải LinkedIn
-    // (e.g. user click từ side panel trong khi tab khác đang focus) thì tìm
-    // bất kỳ tab LinkedIn nào đang mở trong cửa sổ hiện tại.
     let tabs = await chrome.tabs.query({ active: true, currentWindow: true })
     if (!tabs[0]?.url?.includes('linkedin.com')) {
       const liTabs = await chrome.tabs.query({ url: '*://*.linkedin.com/*', currentWindow: true })
@@ -269,16 +286,9 @@ export default function App() {
     }
     const liveTabId = tabs[0]?.id
     if (!liveTabId) throw new Error('Không tìm thấy tab LinkedIn nào đang mở')
-    // frameId: 0 = frame chính (top-level) — content script cũng chạy trong mọi
-    // iframe con (all_frames: true trong manifest, kể cả iframe ad-tracking), nên
-    // nếu không giới hạn frame, action sẽ chạy nhầm trong iframe với context sai
-    // (referer sai, thiếu header trang thật) thay vì trang LinkedIn thật.
     return new Promise<void>((resolve, reject) => {
       chrome.tabs.sendMessage(liveTabId, message, { frameId: 0 }, () => {
         if (chrome.runtime.lastError) {
-          // Reset __CL_INIT__ so the guard in content.ts allows init() to re-run —
-          // globalThis of an isolated world survives extension reloads, so the flag
-          // can stay true even though the onMessage listener behind it is dead.
           chrome.scripting.executeScript({
             target: { tabId: liveTabId, frameIds: [0] },
             func: () => { (globalThis as Record<string, unknown>)['__CL_INIT__'] = false },
@@ -296,7 +306,7 @@ export default function App() {
     })
   }, [])
 
-  // ── Handlers ──────────────────────────────────────────────────────────────
+  // ── Crawl Lead/Company ────────────────────────────────────────────────────
   const handleCrawlLead = useCallback(() => {
     if (!tabId) return
     setLeadStatus('fetching'); setLeadProgress(DEFAULT_PROGRESS); setLeadCsv(null)
@@ -321,13 +331,13 @@ export default function App() {
     sendToTab({ type: 'CANCEL_JOB', job: 'company' }).catch(() => {})
   }, [sendToTab, pushLog])
 
+  // ── Website ───────────────────────────────────────────────────────────────
   const websiteAbortRef = useRef<AbortController | null>(null)
 
-const handleCrawlWebsite = useCallback(async () => {
+  const handleCrawlWebsite = useCallback(async () => {
     const url = websiteUrl.trim()
     if (!url) return
-    setWebsiteStatus('fetching')
-    setWebsiteResult(null)
+    setWebsiteStatus('fetching'); setWebsiteResult(null)
     pushLog({ level: 'info', source: 'website', text: `▶ crawling ${url}`, ts: Date.now() })
     const alive = await checkServer()
     if (!alive) { setWebsiteStatus('error'); pushLog({ level: 'error', source: 'website', text: '✗ server offline — chạy: python -m uvicorn server:app --port 3006', ts: Date.now() }); return }
@@ -337,11 +347,7 @@ const handleCrawlWebsite = useCallback(async () => {
     try {
       res = await crawlUrl(url, controller.signal)
     } catch (e: unknown) {
-      if (e instanceof Error && e.name === 'AbortError') {
-        setWebsiteStatus('cancelled')
-        pushLog({ level: 'info', source: 'website', text: '⏹ Đã hủy', ts: Date.now() })
-        return
-      }
+      if (e instanceof Error && e.name === 'AbortError') { setWebsiteStatus('cancelled'); pushLog({ level: 'info', source: 'website', text: '⏹ Đã hủy', ts: Date.now() }); return }
       setWebsiteStatus('error')
       pushLog({ level: 'error', source: 'website', text: e instanceof Error ? e.message : String(e), ts: Date.now() })
       return
@@ -353,18 +359,16 @@ const handleCrawlWebsite = useCallback(async () => {
       if (res.blog)           pushLog({ level: 'info', source: 'website', text: `Blog:\n${res.blog}`, ts: Date.now() })
       if (res.du_an_gan_nhat) pushLog({ level: 'info', source: 'website', text: `Dự án: ${res.du_an_gan_nhat}`, ts: Date.now() })
       if (res.doi_tac)        pushLog({ level: 'info', source: 'website', text: `Đối tác: ${res.doi_tac}`, ts: Date.now() })
-      setWebsiteResult(res)
-      setWebsiteStatus('done')
+      setWebsiteResult(res); setWebsiteStatus('done')
     } else {
       pushLog({ level: 'error', source: 'website', text: `✗ ${res.error}`, ts: Date.now() })
       setWebsiteStatus('error')
     }
   }, [websiteUrl, pushLog])
 
-  const handleCancelWebsite = useCallback(() => {
-    websiteAbortRef.current?.abort()
-  }, [])
+  const handleCancelWebsite = useCallback(() => { websiteAbortRef.current?.abort() }, [])
 
+  // ── Sheet URL parse ───────────────────────────────────────────────────────
   const handleSheetUrlPaste = useCallback((raw: string) => {
     setSheetPasteUrl(raw)
     const idMatch  = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/)
@@ -373,76 +377,129 @@ const handleCrawlWebsite = useCallback(async () => {
     if (gidMatch) setSheetGid(gidMatch[1])
   }, [])
 
-  const handleStartSheet = useCallback(() => {
+  const basePayload = useCallback(() => ({
+    spreadsheet_id: sheetId.trim(),
+    gid: sheetGid ? Number(sheetGid) : null,
+    limit: rowLimit ? Number(rowLimit) : null,
+  }), [sheetId, sheetGid, rowLimit])
+
+  // ── Generate handlers ─────────────────────────────────────────────────────
+  const handleEnrichCompany = useCallback(() => {
     if (!sheetId.trim()) return
     setSheetStatus('fetching')
-    const modeLabel = sheetMode === 'enrich' ? 'Company' : sheetMode === 'genmsg' ? 'Gen Message' : 'LinkedIn Posts'
-    pushLog({ level: 'info', source: 'sheet', text: `▶ ${modeLabel} — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
-    const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null, limit: rowLimit ? Number(rowLimit) : null }
-    const msgType = sheetMode === 'enrich' ? 'START_ENRICH_SHEET'
-                  : sheetMode === 'genmsg' ? 'START_GEN_CONNECT_MSG'
-                  : 'START_LINKEDIN_SHEET'
-    const fullPayload = sheetMode === 'linkedin' ? { ...payload, col_linkedin: colLinkedin }
-                      : sheetMode === 'genmsg'   ? { ...payload, regen: genMsgRegen }
-                      : payload
-    chrome.runtime.sendMessage({ type: msgType, payload: fullPayload })
-  }, [sheetId, sheetGid, rowLimit, sheetMode, colLinkedin, pushLog])
+    pushLog({ level: 'info', source: 'sheet', text: `▶ Enrich Company — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
+    chrome.runtime.sendMessage({ type: 'START_ENRICH_SHEET', payload: basePayload() })
+  }, [sheetId, rowLimit, basePayload, pushLog])
+
+  const handleCrawlPosts = useCallback(() => {
+    if (!sheetId.trim()) return
+    setSheetStatus('fetching')
+    pushLog({ level: 'info', source: 'sheet', text: `▶ Crawl LinkedIn Posts — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
+    chrome.runtime.sendMessage({ type: 'START_LINKEDIN_SHEET', payload: { ...basePayload(), col_linkedin: colLinkedin } })
+  }, [sheetId, rowLimit, colLinkedin, basePayload, pushLog])
+
+  const handleGenConnectMsg = useCallback(() => {
+    if (!sheetId.trim()) return
+    setSheetStatus('fetching')
+    pushLog({ level: 'info', source: 'sheet', text: `▶ Gen Connect Message — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
+    chrome.runtime.sendMessage({ type: 'START_GEN_CONNECT_MSG', payload: { ...basePayload(), regen: genMsgRegen } })
+  }, [sheetId, rowLimit, genMsgRegen, basePayload, pushLog])
+
+  const handleGenComment = useCallback(() => {
+    if (!sheetId.trim()) return
+    setSheetStatus('fetching')
+    pushLog({ level: 'info', source: 'sheet', text: `▶ Gen Comment (AI) — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
+    chrome.runtime.sendMessage({ type: 'START_GEN_POST_COMMENT', payload: { ...basePayload(), regen: genCommentRegen } })
+  }, [sheetId, rowLimit, genCommentRegen, basePayload, pushLog])
 
   const handleCancelSheet = useCallback(() => {
     pushLog({ level: 'info', source: 'sheet', text: '⏹ Đang hủy…', ts: Date.now() })
     chrome.runtime.sendMessage({ type: 'RESET_ENRICH' })
   }, [pushLog])
 
-  const handleStartGenComment = useCallback(() => {
-    if (!sheetId.trim()) return
-    setSheetStatus('fetching')
-    pushLog({ level: 'info', source: 'sheet', text: `▶ Gen Comment (AI) — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
-    const payload = {
-      spreadsheet_id: sheetId.trim(),
-      gid: sheetGid ? Number(sheetGid) : null,
-      limit: rowLimit ? Number(rowLimit) : null,
-      regen: genCommentRegen,
-    }
-    chrome.runtime.sendMessage({ type: 'START_GEN_POST_COMMENT', payload })
-  }, [sheetId, sheetGid, rowLimit, genCommentRegen, pushLog])
-
-  const handleAutoAction = useCallback(() => {
+  // ── Automate handlers ─────────────────────────────────────────────────────
+  const handleAutoConnect = useCallback(() => {
     if (!sheetId.trim()) return
     setAutoStatus('fetching')
-    const label = autoAction === 'connect' ? 'Auto Connect' : 'Auto Message'
-    pushLog({ level: 'info', source: 'sheet', text: `▶ ${label} — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
-    const payload: Record<string, unknown> = {
-      spreadsheet_id: sheetId.trim(),
-      gid: sheetGid ? Number(sheetGid) : null,
-      limit: rowLimit ? Number(rowLimit) : null,
+    pushLog({ level: 'info', source: 'sheet', text: `▶ Auto Connect — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
+    const payload = {
+      ...basePayload(),
       col_linkedin: colLinkedin,
+      col_message: colMessage || 'connectMsg',
+      delay_base_ms: Math.max(0, Number(connectDelayBase) || 0) * 1000,
+      delay_jitter_ms: Math.max(0, Number(connectDelayJitter) || 0) * 1000,
     }
-    if (autoAction === 'message') payload['message_template'] = messageTemplate
-    if (autoAction === 'connect') {
-      payload['col_message'] = colMessage || 'connectMsg'
-      payload['delay_base_ms'] = Math.max(0, Number(connectDelayBase) || 0) * 1000
-      payload['delay_jitter_ms'] = Math.max(0, Number(connectDelayJitter) || 0) * 1000
-    }
-    const msgType = autoAction === 'connect' ? 'START_AUTO_CONNECT' : 'START_AUTO_MESSAGE'
-    // Gửi qua background SW thay vì sendToTab để tránh lỗi "Receiving end does not exist"
-    // khi content script chưa inject vào tab LinkedIn
-    chrome.runtime.sendMessage({ type: msgType, payload }, (res) => {
-      if (!res?.ok) {
-        setAutoStatus('error')
-        pushLog({ level: 'error', source: 'sheet', text: res?.error ?? 'Không thể kết nối tới tab LinkedIn', ts: Date.now() })
-      }
+    chrome.runtime.sendMessage({ type: 'START_AUTO_CONNECT', payload }, (res) => {
+      if (!res?.ok) { setAutoStatus('error'); pushLog({ level: 'error', source: 'sheet', text: res?.error ?? 'Không thể kết nối tới tab LinkedIn', ts: Date.now() }) }
     })
-  }, [sheetId, sheetGid, rowLimit, autoAction, messageTemplate, colMessage, connectDelayBase, connectDelayJitter, colLinkedin, sendToTab, pushLog])
+  }, [sheetId, rowLimit, colLinkedin, colMessage, connectDelayBase, connectDelayJitter, basePayload, pushLog])
 
-  const handleCancelAuto = useCallback(() => {
+  const handleCancelAutoConnect = useCallback(() => {
     pushLog({ level: 'info', source: 'sheet', text: '⏹ Đang hủy — sẽ dừng sau bước hiện tại…', ts: Date.now() })
-    if (autoAction === 'connect') {
-      chrome.runtime.sendMessage({ type: 'CANCEL_AUTO_CONNECT' })
-    } else {
-      sendToTab({ type: 'CANCEL_JOB', job: 'message' }).catch(() => {})
-    }
+    chrome.runtime.sendMessage({ type: 'CANCEL_AUTO_CONNECT' })
     setAutoStatus('cancelled')
-  }, [autoAction, sendToTab, pushLog])
+  }, [pushLog])
+
+  const handleAutoMessage = useCallback(() => {
+    if (!sheetId.trim()) return
+    setAutoStatus('fetching')
+    pushLog({ level: 'info', source: 'sheet', text: `▶ Auto Message — ${sheetId.slice(0, 16)}… limit=${rowLimit || 'all'}`, ts: Date.now() })
+    const payload = { ...basePayload(), col_linkedin: colLinkedin, message_template: messageTemplate }
+    chrome.runtime.sendMessage({ type: 'START_AUTO_MESSAGE', payload }, (res) => {
+      if (!res?.ok) { setAutoStatus('error'); pushLog({ level: 'error', source: 'sheet', text: res?.error ?? 'Không thể kết nối tới tab LinkedIn', ts: Date.now() }) }
+    })
+  }, [sheetId, rowLimit, colLinkedin, messageTemplate, basePayload, pushLog])
+
+  const handleCancelAutoMessage = useCallback(() => {
+    pushLog({ level: 'info', source: 'sheet', text: '⏹ Đang hủy…', ts: Date.now() })
+    sendToTab({ type: 'CANCEL_JOB', job: 'message' }).catch(() => {})
+    setAutoStatus('cancelled')
+  }, [sendToTab, pushLog])
+
+  const handleOpenAutoLike = useCallback(() => {
+    if (!sheetId.trim()) return
+    setLikeStatus('fetching')
+    pushLog({ level: 'info', source: 'like', text: `▶ Auto Like — đọc sheet…`, ts: Date.now() })
+    const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null }
+    chrome.runtime.sendMessage({ type: 'START_AUTO_LIKE_FETCH', payload }, (res) => {
+      if (!res?.ok) { setLikeStatus('error'); pushLog({ level: 'error', source: 'like', text: `✗ ${res?.error ?? 'unknown error'}`, ts: Date.now() }); return }
+      const items = res.items as LikeableItem[]
+      setLikeStatus('idle')
+      pushLog({ level: 'info', source: 'like', text: `Tìm thấy ${items.length} bài viết có thể like`, ts: Date.now() })
+      setLikeItems(items)
+      const grouped = items.reduce((acc, item) => {
+        const key = item.entityUrn || item.name || 'Unknown'
+        if (!acc[key]) acc[key] = []
+        acc[key].push(item)
+        return acc
+      }, {} as Record<string, LikeableItem[]>)
+      setLikeSelected(Object.fromEntries(Object.keys(grouped).map(k => [k, true])))
+      setLikeModalOpen(true)
+    })
+  }, [sheetId, sheetGid, pushLog])
+
+  const handleSubmitAutoLike = useCallback(() => {
+    const grouped = likeItems.reduce((acc, item) => {
+      const key = item.entityUrn || item.name || 'Unknown'
+      if (!acc[key]) acc[key] = []
+      acc[key].push(item)
+      return acc
+    }, {} as Record<string, LikeableItem[]>)
+    const selectedPosts = Object.entries(grouped).filter(([key]) => likeSelected[key]).flatMap(([, posts]) => posts)
+    if (!selectedPosts.length) return
+    setLikeModalOpen(false); setLikeStatus('fetching')
+    const selectedUserCount = Object.keys(grouped).filter(k => likeSelected[k]).length
+    pushLog({ level: 'info', source: 'like', text: `▶ Auto Like — ${selectedPosts.length} bài đã chọn (${selectedUserCount} users)`, ts: Date.now() })
+    const delayBaseMs   = Math.max(0, Number(likeDelayBase) || 0) * 1000
+    const delayJitterMs = Math.max(0, Number(likeDelayJitter) || 0) * 1000
+    sendToTab({ type: 'START_AUTO_LIKE_RUN', items: selectedPosts, delayBaseMs, delayJitterMs })
+      .catch(err => { setLikeStatus('error'); pushLog({ level: 'error', source: 'like', text: err.message, ts: Date.now() }) })
+  }, [likeItems, likeSelected, likeDelayBase, likeDelayJitter, sendToTab, pushLog])
+
+  const handleCancelLike = useCallback(() => {
+    pushLog({ level: 'info', source: 'like', text: '⏹ Đang hủy…', ts: Date.now() })
+    sendToTab({ type: 'CANCEL_JOB', job: 'like' }).catch(() => {})
+  }, [sendToTab, pushLog])
 
   const handleOpenAutoComment = useCallback(() => {
     if (!sheetId.trim()) return
@@ -450,11 +507,7 @@ const handleCrawlWebsite = useCallback(async () => {
     pushLog({ level: 'info', source: 'comment', text: `▶ Auto Comment — đọc sheet…`, ts: Date.now() })
     const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null }
     chrome.runtime.sendMessage({ type: 'START_AUTO_LIKE_FETCH', payload }, (res) => {
-      if (!res?.ok) {
-        setCommentStatus('error')
-        pushLog({ level: 'error', source: 'comment', text: `✗ ${res?.error ?? 'unknown error'}`, ts: Date.now() })
-        return
-      }
+      if (!res?.ok) { setCommentStatus('error'); pushLog({ level: 'error', source: 'comment', text: `✗ ${res?.error ?? 'unknown error'}`, ts: Date.now() }); return }
       const items = res.items as LikeableItem[]
       setCommentStatus('idle')
       pushLog({ level: 'info', source: 'comment', text: `Tìm thấy ${items.length} bài viết có thể comment`, ts: Date.now() })
@@ -477,15 +530,12 @@ const handleCrawlWebsite = useCallback(async () => {
       acc[key].push(item)
       return acc
     }, {} as Record<string, LikeableItem[]>)
-    const selectedPosts = Object.entries(grouped)
-      .filter(([key]) => commentSelected[key])
-      .flatMap(([, posts]) => posts)
+    const selectedPosts = Object.entries(grouped).filter(([key]) => commentSelected[key]).flatMap(([, posts]) => posts)
     if (!selectedPosts.length) return
-    setCommentModalOpen(false)
-    setCommentStatus('fetching')
+    setCommentModalOpen(false); setCommentStatus('fetching')
     const selectedUserCount = Object.keys(grouped).filter(k => commentSelected[k]).length
     pushLog({ level: 'info', source: 'comment', text: `▶ Auto Comment — ${selectedPosts.length} bài (${selectedUserCount} users)`, ts: Date.now() })
-    const delayBaseMs = Math.max(0, Number(commentDelayBase) || 0) * 1000
+    const delayBaseMs   = Math.max(0, Number(commentDelayBase) || 0) * 1000
     const delayJitterMs = Math.max(0, Number(commentDelayJitter) || 0) * 1000
     sendToTab({ type: 'START_AUTO_COMMENT_RUN', items: selectedPosts, delayBaseMs, delayJitterMs })
       .catch(err => { setCommentStatus('error'); pushLog({ level: 'error', source: 'comment', text: err.message, ts: Date.now() }) })
@@ -496,93 +546,69 @@ const handleCrawlWebsite = useCallback(async () => {
     sendToTab({ type: 'CANCEL_JOB', job: 'comment' }).catch(() => {})
   }, [sendToTab, pushLog])
 
-  const handleOpenAutoLike = useCallback(() => {
-    if (!sheetId.trim()) return
-    setLikeStatus('fetching')
-    pushLog({ level: 'info', source: 'like', text: `▶ Auto Like — đọc sheet…`, ts: Date.now() })
-    const payload = { spreadsheet_id: sheetId.trim(), gid: sheetGid ? Number(sheetGid) : null }
-    chrome.runtime.sendMessage({ type: 'START_AUTO_LIKE_FETCH', payload }, (res) => {
-      if (!res?.ok) {
-        setLikeStatus('error')
-        pushLog({ level: 'error', source: 'like', text: `✗ ${res?.error ?? 'unknown error'}`, ts: Date.now() })
-        return
-      }
-      const items = res.items as LikeableItem[]
-      setLikeStatus('idle')
-      pushLog({ level: 'info', source: 'like', text: `Tìm thấy ${items.length} bài viết có thể like`, ts: Date.now() })
-      setLikeItems(items)
-
-      // Initialize selection state by user key
-      const grouped = items.reduce((acc, item) => {
-        const key = item.entityUrn || item.name || 'Unknown'
-        if (!acc[key]) acc[key] = []
-        acc[key].push(item)
-        return acc
-      }, {} as Record<string, LikeableItem[]>)
-      setLikeSelected(Object.fromEntries(Object.keys(grouped).map(k => [k, true])))
-
-      setLikeModalOpen(true)
-    })
-  }, [sheetId, sheetGid, pushLog])
-
-  const handleSubmitAutoLike = useCallback(() => {
-    // [NEW] Group items
-    const grouped = likeItems.reduce((acc, item) => {
-      const key = item.entityUrn || item.name || 'Unknown'
-      if (!acc[key]) acc[key] = []
-      acc[key].push(item)
-      return acc
-    }, {} as Record<string, LikeableItem[]>)
-
-    // [NEW] Flatten selected users → posts
-    const selectedPosts = Object.entries(grouped)
-      .filter(([key, _]) => likeSelected[key])
-      .flatMap(([_, posts]) => posts)
-
-    if (!selectedPosts.length) return
-
-    setLikeModalOpen(false)
-    setLikeStatus('fetching')
-
-    // [NEW] Log with user count
-    const selectedUserCount = Object.keys(grouped).filter(k => likeSelected[k]).length
-    pushLog({
-      level: 'info',
-      source: 'like',
-      text: `▶ Auto Like — ${selectedPosts.length} bài đã chọn (${selectedUserCount} users)`,
-      ts: Date.now()
-    })
-
-    const delayBaseMs = Math.max(0, Number(likeDelayBase) || 0) * 1000
-    const delayJitterMs = Math.max(0, Number(likeDelayJitter) || 0) * 1000
-    sendToTab({ type: 'START_AUTO_LIKE_RUN', items: selectedPosts, delayBaseMs, delayJitterMs })
-      .catch(err => { setLikeStatus('error'); pushLog({ level: 'error', source: 'like', text: err.message, ts: Date.now() }) })
-  }, [likeItems, likeSelected, likeDelayBase, likeDelayJitter, sendToTab, pushLog])
-
-  const handleCancelLike = useCallback(() => {
-    pushLog({ level: 'info', source: 'like', text: '⏹ Đang hủy…', ts: Date.now() })
-    sendToTab({ type: 'CANCEL_JOB', job: 'like' }).catch(() => {})
-  }, [sendToTab, pushLog])
-
   // ── Computed ──────────────────────────────────────────────────────────────
-  const leadBusy    = leadStatus === 'fetching' || leadStatus === 'enriching'
+  const leadBusy    = leadStatus    === 'fetching' || leadStatus    === 'enriching'
   const companyBusy = companyStatus === 'fetching' || companyStatus === 'enriching'
   const websiteBusy = websiteStatus === 'fetching'
-  const sheetBusy   = sheetStatus === 'fetching'
-  const autoBusy    = autoStatus === 'fetching'
-  const likeCommentBusy = likeStatus === 'fetching' || commentStatus === 'fetching'
-  const anyActive   = leadBusy || companyBusy || websiteBusy || sheetBusy || autoBusy || likeCommentBusy
+  const sheetBusy   = sheetStatus   === 'fetching'
+  const autoBusy    = autoStatus    === 'fetching'
+  const likeBusy    = likeStatus    === 'fetching'
+  const commentBusy = commentStatus === 'fetching'
+  const anyActive   = leadBusy || companyBusy || websiteBusy || sheetBusy || autoBusy || likeBusy || commentBusy
+
+  // ── Active flow for visualization ─────────────────────────────────────────
+  const activeFlow = (() => {
+    if (leadBusy || leadStatus === 'done' || leadStatus === 'error') {
+      const f = FLOWS.lead
+      const step = leadStatus === 'done' || leadStatus === 'error' ? 2
+        : leadProgress.phase === 'enrich' ? 1 : 0
+      return { ...f, step, done: leadStatus === 'done', error: leadStatus === 'error' }
+    }
+    if (companyBusy || companyStatus === 'done' || companyStatus === 'error') {
+      const f = FLOWS.company
+      const step = companyStatus === 'done' || companyStatus === 'error' ? 2
+        : companyProgress.phase === 'enrich' ? 1 : 0
+      return { ...f, step, done: companyStatus === 'done', error: companyStatus === 'error' }
+    }
+    if (autoBusy || autoStatus === 'done') {
+      const key = automateView === 'message' ? 'message' : 'connect'
+      const f = FLOWS[key]
+      const step = autoStatus === 'done' ? f.steps.length - 1 : detectStep(logs, f.source!, f.patterns!)
+      return { ...f, step, done: autoStatus === 'done', error: autoStatus === 'error' }
+    }
+    if (likeBusy || likeStatus === 'done') {
+      const f = FLOWS.like
+      const step = likeStatus === 'done' ? f.steps.length - 1 : detectStep(logs, f.source!, f.patterns!)
+      return { ...f, step, done: likeStatus === 'done', error: likeStatus === 'error' }
+    }
+    if (commentBusy || commentStatus === 'done') {
+      const f = FLOWS.comment
+      const step = commentStatus === 'done' ? f.steps.length - 1 : detectStep(logs, f.source!, f.patterns!)
+      return { ...f, step, done: commentStatus === 'done', error: commentStatus === 'error' }
+    }
+    if (sheetBusy || sheetStatus === 'done') {
+      const key = generateView === 'posts' ? 'posts'
+        : generateView === 'genmsg' ? 'genmsg'
+        : generateView === 'gencomment' ? 'gencomment'
+        : 'enrich'
+      const f = FLOWS[key]
+      const step = sheetStatus === 'done' ? f.steps.length - 1 : detectStep(logs, f.source!, f.patterns!)
+      return { ...f, step, done: sheetStatus === 'done', error: sheetStatus === 'error' }
+    }
+    return null
+  })()
+
   const hostname = (() => { try { return new URL(tabUrl).hostname } catch { return tabUrl } })()
   const isLinkedInPage = tabUrl.includes('linkedin.com/sales')
 
-  // Filter logs theo tab đang xem
   const tabSources: Record<AppTab, string[]> = {
-    linkedin: ['lead', 'company'],
-    website:  ['website'],
-    sheet:    ['sheet', 'like', 'comment'],
+    crawl:    ['lead', 'company', 'website'],
+    automate: ['sheet', 'like', 'comment'],
+    generate: ['sheet'],
   }
   const visibleLogs = logs.filter(e => tabSources[activeTab].includes(e.source ?? ''))
 
+  // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div style={s.shell}>
       {/* Header */}
@@ -599,9 +625,9 @@ const handleCrawlWebsite = useCallback(async () => {
 
       {/* Tab bar */}
       <div style={s.tabBar}>
-        {(['linkedin', 'website', 'sheet'] as AppTab[]).map(t => (
+        {(['crawl', 'automate', 'generate'] as AppTab[]).map(t => (
           <button key={t} style={{ ...s.tabBtn, ...(activeTab === t ? s.tabBtnActive : {}) }} onClick={() => setActiveTab(t)}>
-            {t === 'linkedin' ? 'LINKEDIN' : t === 'website' ? 'WEBSITE' : 'SHEET'}
+            {t === 'crawl' ? 'CRAWL' : t === 'automate' ? 'AUTOMATE' : 'GENERATE'}
           </button>
         ))}
       </div>
@@ -609,21 +635,31 @@ const handleCrawlWebsite = useCallback(async () => {
       {/* Tab content */}
       <div style={s.tabContent}>
 
-        {/* ── LINKEDIN tab ── */}
-        {activeTab === 'linkedin' && (
+        {/* ── CRAWL tab ── */}
+        {activeTab === 'crawl' && (
           <div style={s.tabPane}>
+            {/* LinkedIn section */}
+            <SectionHead label="LINKEDIN SALES NAVIGATOR" />
             <div style={s.targetRow}>
-              <span style={s.label}>TARGET</span>
+              <span style={s.dimLabel}>TARGET</span>
               <span style={s.urlText} title={tabUrl}>{hostname}</span>
             </div>
             {!isLinkedInPage && (
-              <div style={{ fontSize: '9px', color: 'var(--warn)', letterSpacing: '1px', textAlign: 'center' as const, padding: '4px 0' }}>
-                ⚠ Navigate to LinkedIn Sales Navigator (linkedin.com/sales) to enable crawl
-              </div>
+              <div style={s.warnBanner}>⚠ Mở linkedin.com/sales để bật crawl</div>
             )}
-            <div style={s.btnGrid}>
-              <CrawlButton label="CRAWL LEAD" color="var(--accent)" status={leadStatus} busy={leadBusy} disabled={!tabId || !isLinkedInPage || companyBusy} tick={tick} onClick={handleCrawlLead} onCancel={handleCancelLead} />
-              <CrawlButton label="CRAWL COMPANY" color="var(--accent2)" status={companyStatus} busy={companyBusy} disabled={!tabId || !isLinkedInPage || leadBusy} tick={tick} onClick={handleCrawlCompany} onCancel={handleCancelCompany} />
+            <div style={s.cardGrid2}>
+              <ActionCard
+                icon="◈" label="LEAD" desc="Crawl danh sách lead"
+                color="var(--accent)" status={leadStatus} busy={leadBusy}
+                disabled={!tabId || !isLinkedInPage || companyBusy} tick={tick}
+                onStart={handleCrawlLead} onCancel={handleCancelLead}
+              />
+              <ActionCard
+                icon="◆" label="COMPANY" desc="Crawl danh sách công ty"
+                color="var(--accent2)" status={companyStatus} busy={companyBusy}
+                disabled={!tabId || !isLinkedInPage || leadBusy} tick={tick}
+                onStart={handleCrawlCompany} onCancel={handleCancelCompany}
+              />
             </div>
             {(leadBusy || leadStatus === 'done' || leadStatus === 'error') && (
               <ProgressPanel status={leadStatus} progress={leadProgress} label="LEAD" color="var(--accent)"
@@ -633,163 +669,216 @@ const handleCrawlWebsite = useCallback(async () => {
               <ProgressPanel status={companyStatus} progress={companyProgress} label="COMPANY" color="var(--accent2)"
                 onDownload={companyCsv ? () => downloadCsv(companyCsv.csv, companyCsv.filename) : undefined} />
             )}
+
           </div>
         )}
 
-        {/* ── WEBSITE tab ── */}
-        {activeTab === 'website' && (
+        {/* ── AUTOMATE tab ── */}
+        {activeTab === 'automate' && automateView === 'grid' && (
           <div style={s.tabPane}>
-            <div style={s.fieldGroup}>
-              <span style={s.label}>WEBSITE URL</span>
-              <input style={s.input} placeholder="https://example.com" value={websiteUrl}
-                onChange={e => setWebsiteUrl(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && !websiteBusy && handleCrawlWebsite()} />
+            <SectionHead label="KẾT NỐI" />
+            <div style={s.cardGrid2}>
+              <ActionCard icon="⊕" label="AUTO CONNECT" desc="Gửi lời mời kèm message"
+                color="var(--accent)" status={autoStatus} busy={autoBusy} disabled={false} tick={tick}
+                onStart={() => setAutomateView('connect')} />
+              <ActionCard icon="◎" label="AUTO MESSAGE" desc="Nhắn cho đã connected"
+                color="var(--accent2)" status={autoStatus} busy={autoBusy} disabled={false} tick={tick}
+                onStart={() => setAutomateView('message')} />
             </div>
-            <CrawlButton label="CRAWL WEBSITE" color="var(--accent3)" status={websiteStatus} busy={websiteBusy} disabled={!websiteUrl.trim()} tick={tick} onClick={handleCrawlWebsite} onCancel={handleCancelWebsite} fullWidth />
-            {websiteStatus !== 'idle' && (
-              <WebsiteProgressPanel status={websiteStatus} result={websiteResult} />
-            )}
+            <SectionHead label="TƯƠNG TÁC BÀI VIẾT" />
+            <div style={s.cardGrid2}>
+              <ActionCard icon="♥" label="AUTO LIKE" desc="Like bài trong sheet"
+                color="var(--accent)" status={likeStatus} busy={likeBusy} disabled={false} tick={tick}
+                onStart={() => setAutomateView('like')} />
+              <ActionCard icon="◉" label="AUTO COMMENT" desc="Comment từng bài viết"
+                color="var(--accent2)" status={commentStatus} busy={commentBusy} disabled={false} tick={tick}
+                onStart={() => setAutomateView('comment')} />
+            </div>
           </div>
         )}
 
-        {/* ── SHEET tab ── */}
-        {activeTab === 'sheet' && (
+        {activeTab === 'automate' && automateView === 'connect' && (
           <div style={s.tabPane}>
-            {/* mode toggle */}
-            <div style={s.segmented}>
-              <button style={{ ...s.segBtn, ...(sheetMode === 'enrich' ? s.segBtnActive : {}) }} onClick={() => setSheetMode('enrich')}>Company</button>
-              <button style={{ ...s.segBtn, ...(sheetMode === 'linkedin' ? s.segBtnActive : {}) }} onClick={() => setSheetMode('linkedin')}>LinkedIn Posts</button>
-              <button style={{ ...s.segBtn, ...(sheetMode === 'genmsg' ? s.segBtnActive : {}) }} onClick={() => setSheetMode('genmsg')}>Gen Msg</button>
-              <button style={{ ...s.segBtn, ...(sheetMode === 'auto' ? s.segBtnActive : {}) }} onClick={() => setSheetMode('auto')}>Auto</button>
+            <DetailHeader title="AUTO CONNECT" color="var(--accent)" onBack={() => setAutomateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <div style={s.fieldGroup}>
+                <span style={s.dimLabel}>CỘT LINKEDIN</span>
+                <input style={s.input} placeholder="linkedUrl" value={colLinkedin} onChange={e => setColLinkedin(e.target.value)} />
+              </div>
+              <div style={s.settingsRow}>
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>MSG COL</span>
+                  <input style={s.inputSm} placeholder="connectMsg" value={colMessage} onChange={e => setColMessage(e.target.value)} />
+                </div>
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>DELAY (s)</span>
+                  <input style={s.inputSm} type="number" min="0" value={connectDelayBase} onChange={e => setConnectDelayBase(e.target.value)} />
+                </div>
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>JITTER (s)</span>
+                  <input style={s.inputSm} type="number" min="0" value={connectDelayJitter} onChange={e => setConnectDelayJitter(e.target.value)} />
+                </div>
+              </div>
             </div>
+            <RunCancelButton label="AUTO CONNECT" color="var(--accent)" status={autoStatus} busy={autoBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleAutoConnect} onCancel={handleCancelAutoConnect} />
+          </div>
+        )}
 
-            {/* sheet URL paste */}
-            <div style={s.fieldGroup}>
-              <span style={s.label}>GOOGLE SHEET URL</span>
-              <input style={{ ...s.input, borderColor: sheetId ? 'var(--accent3)' : undefined }}
-                placeholder="Paste Sheet URL…"
-                value={sheetPasteUrl}
-                onChange={e => handleSheetUrlPaste(e.target.value)} />
-              {sheetId && (
-                <div style={s.parsedInfo}>
-                  <span style={{ color: 'var(--accent3)' }}>ID </span>{sheetId.slice(0, 20)}…
-                  {sheetGid && <><span style={{ color: 'var(--accent3)', marginLeft: 8 }}>GID </span>{sheetGid}</>}
-                </div>
-              )}
+        {activeTab === 'automate' && automateView === 'message' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="AUTO MESSAGE" color="var(--accent2)" onBack={() => setAutomateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <div style={s.fieldGroup}>
+                <span style={s.dimLabel}>CỘT LINKEDIN</span>
+                <input style={s.input} placeholder="linkedUrl" value={colLinkedin} onChange={e => setColLinkedin(e.target.value)} />
+              </div>
+              <div style={s.fieldGroup}>
+                <span style={s.dimLabel}>MESSAGE TEMPLATE</span>
+                <textarea style={{ ...s.input, height: 80, resize: 'vertical' as const, fontFamily: 'inherit' }}
+                  placeholder={'Hi {{firstName}}, …'} value={messageTemplate} onChange={e => setMessageTemplate(e.target.value)} />
+              </div>
             </div>
+            <RunCancelButton label="AUTO MESSAGE" color="var(--accent2)" status={autoStatus} busy={autoBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleAutoMessage} onCancel={handleCancelAutoMessage} />
+          </div>
+        )}
 
-            {/* options */}
-            <div style={s.fieldGroup}>
-              <span style={s.label}>LIMIT</span>
-              <input style={s.input} placeholder="15" value={rowLimit} onChange={e => setRowLimit(e.target.value)} />
+        {activeTab === 'automate' && automateView === 'like' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="AUTO LIKE" color="var(--accent)" onBack={() => setAutomateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <div style={s.settingsRow}>
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>DELAY (s)</span>
+                  <input style={s.inputSm} type="number" min="0" value={likeDelayBase} onChange={e => setLikeDelayBase(e.target.value)} />
+                </div>
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>JITTER (s)</span>
+                  <input style={s.inputSm} type="number" min="0" value={likeDelayJitter} onChange={e => setLikeDelayJitter(e.target.value)} />
+                </div>
+              </div>
             </div>
+            <RunCancelButton label="AUTO LIKE" color="var(--accent)" status={likeStatus} busy={likeBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleOpenAutoLike} onCancel={handleCancelLike} />
+          </div>
+        )}
 
-            {sheetMode !== 'auto' && (
-              <>
-                {sheetMode === 'genmsg' && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-                    <label style={{ ...s.label, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <input type="checkbox" checked={genMsgRegen} onChange={e => setGenMsgRegen(e.target.checked)} />
-                      Re-generate existing
-                    </label>
-                  </div>
-                )}
-                <CrawlButton
-                  label={sheetMode === 'enrich' ? 'START COMPANY' : sheetMode === 'genmsg' ? 'GEN MESSAGES' : 'CRAWL POSTS'}
-                  color="var(--accent3)" status={sheetStatus} busy={sheetBusy}
-                  disabled={!sheetId.trim()} tick={tick} onClick={handleStartSheet} onCancel={handleCancelSheet} fullWidth
-                />
-              </>
-            )}
-
-            {sheetMode === 'auto' && (
-              <>
-                {/* sub-toggle */}
-                <div style={{ ...s.segmented, marginBottom: 6 }}>
-                  <button style={{ ...s.segBtn, ...(autoAction === 'connect' ? s.segBtnActive : {}) }} onClick={() => setAutoAction('connect')}>Connect+Msg</button>
-                  <button style={{ ...s.segBtn, ...(autoAction === 'message'    ? s.segBtnActive : {}) }} onClick={() => setAutoAction('message')}>Message</button>
+        {activeTab === 'automate' && automateView === 'comment' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="AUTO COMMENT" color="var(--accent2)" onBack={() => setAutomateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <div style={s.settingsRow}>
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>DELAY (s)</span>
+                  <input style={s.inputSm} type="number" min="0" value={commentDelayBase} onChange={e => setCommentDelayBase(e.target.value)} />
                 </div>
-
-                {autoAction === 'connect' && (
-                  <>
-                    <div style={s.fieldGroup}>
-                      <span style={s.label}>MESSAGE COLUMN</span>
-                      <input
-                        style={s.input}
-                        placeholder="connectMsg"
-                        value={colMessage}
-                        onChange={e => setColMessage(e.target.value)}
-                      />
-                    </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <div style={{ ...s.fieldGroup, flex: 1 }}>
-                        <span style={s.label}>DELAY BASE (s)</span>
-                        <input
-                          style={s.input}
-                          type="number" min="0" placeholder="10"
-                          value={connectDelayBase}
-                          onChange={e => setConnectDelayBase(e.target.value)}
-                        />
-                      </div>
-                      <div style={{ ...s.fieldGroup, flex: 1 }}>
-                        <span style={s.label}>JITTER (s)</span>
-                        <input
-                          style={s.input}
-                          type="number" min="0" placeholder="10"
-                          value={connectDelayJitter}
-                          onChange={e => setConnectDelayJitter(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                  </>
-                )}
-
-                {autoAction === 'message' && (
-                  <div style={s.fieldGroup}>
-                    <span style={s.label}>MESSAGE TEMPLATE</span>
-                    <textarea
-                      style={{ ...s.input, height: 64, resize: 'vertical' as const, fontFamily: 'inherit' }}
-                      placeholder={'Hi {{firstName}}, ...'}
-                      value={messageTemplate}
-                      onChange={e => setMessageTemplate(e.target.value)}
-                    />
-                  </div>
-                )}
-
-                <CrawlButton
-                  label={autoAction === 'connect' ? 'AUTO CONNECT' : 'AUTO MESSAGE'}
-                  color="var(--accent)" status={autoStatus} busy={autoBusy}
-                  disabled={!sheetId.trim()} tick={tick} onClick={handleAutoAction} onCancel={handleCancelAuto} fullWidth
-                />
-
-                {/* Đọc trực tiếp cột "Bài Viết" từ sheet — Auto Like gọi LinkedIn thật */}
-                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                  <CrawlButton
-                    label="AUTO LIKE" color="var(--accent2)" status={likeStatus} busy={likeStatus === 'fetching'}
-                    disabled={!sheetId.trim()} tick={tick} onClick={handleOpenAutoLike} onCancel={handleCancelLike}
-                  />
-                  <CrawlButton
-                    label="AUTO COMMENT" color="var(--accent2)" status={commentStatus} busy={commentStatus === 'fetching'}
-                    disabled={!sheetId.trim()} tick={tick} onClick={handleOpenAutoComment} onCancel={handleCancelComment}
-                  />
+                <div style={s.fieldGroupInline}>
+                  <span style={s.dimLabel}>JITTER (s)</span>
+                  <input style={s.inputSm} type="number" min="0" value={commentDelayJitter} onChange={e => setCommentDelayJitter(e.target.value)} />
                 </div>
+              </div>
+            </div>
+            <RunCancelButton label="AUTO COMMENT" color="var(--accent2)" status={commentStatus} busy={commentBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleOpenAutoComment} onCancel={handleCancelComment} />
+          </div>
+        )}
 
-                {/* Gen Comment (AI) — DeepSeek sinh comment từ cột "Bài Viết", ghi vào Post_Comment */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, marginBottom: 6 }}>
-                  <label style={{ ...s.label, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5 }}>
-                    <input type="checkbox" checked={genCommentRegen} onChange={e => setGenCommentRegen(e.target.checked)} />
-                    Re-generate existing
-                  </label>
-                </div>
-                <CrawlButton
-                  label="GEN COMMENT (AI)" color="var(--accent3)" status={sheetStatus} busy={sheetBusy}
-                  disabled={!sheetId.trim()} tick={tick} onClick={handleStartGenComment} onCancel={handleCancelSheet} fullWidth
-                />
-              </>
-            )}
+        {/* ── GENERATE tab ── */}
+        {activeTab === 'generate' && generateView === 'grid' && (
+          <div style={s.tabPane}>
+            <SectionHead label="LÀM GIÀU DỮ LIỆU" />
+            <div style={s.cardGrid2}>
+              <ActionCard icon="◈" label="ENRICH" desc="Company từ sheet"
+                color="var(--accent3)" status={sheetStatus} busy={sheetBusy} disabled={false} tick={tick}
+                onStart={() => setGenerateView('enrich')} />
+              <ActionCard icon="◆" label="CRAWL POSTS" desc="Bài viết LinkedIn"
+                color="var(--accent3)" status={sheetStatus} busy={sheetBusy} disabled={false} tick={tick}
+                onStart={() => setGenerateView('posts')} />
+            </div>
+            <SectionHead label="AI SINH NỘI DUNG" />
+            <div style={s.cardGrid2}>
+              <ActionCard icon="✦" label="GEN MSG" desc="Tin nhắn kết nối"
+                color="var(--accent)" status={sheetStatus} busy={sheetBusy} disabled={false} tick={tick}
+                onStart={() => setGenerateView('genmsg')} />
+              <ActionCard icon="✧" label="GEN COMMENT" desc="Comment bài viết AI"
+                color="var(--accent2)" status={sheetStatus} busy={sheetBusy} disabled={false} tick={tick}
+                onStart={() => setGenerateView('gencomment')} />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'generate' && generateView === 'enrich' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="ENRICH COMPANY" color="var(--accent3)" onBack={() => setGenerateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <RunCancelButton label="ENRICH COMPANY" color="var(--accent3)" status={sheetStatus} busy={sheetBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleEnrichCompany} onCancel={handleCancelSheet} />
+          </div>
+        )}
+
+        {activeTab === 'generate' && generateView === 'posts' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="CRAWL POSTS" color="var(--accent3)" onBack={() => setGenerateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <div style={s.fieldGroup}>
+                <span style={s.dimLabel}>CỘT LINKEDIN</span>
+                <input style={s.input} placeholder="linkedUrl" value={colLinkedin} onChange={e => setColLinkedin(e.target.value)} />
+              </div>
+            </div>
+            <RunCancelButton label="CRAWL POSTS" color="var(--accent3)" status={sheetStatus} busy={sheetBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleCrawlPosts} onCancel={handleCancelSheet} />
+          </div>
+        )}
+
+        {activeTab === 'generate' && generateView === 'genmsg' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="GEN CONNECT MSG" color="var(--accent)" onBack={() => setGenerateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <label style={s.checkRow}>
+                <input type="checkbox" checked={genMsgRegen} onChange={e => setGenMsgRegen(e.target.checked)} />
+                <span style={s.dimLabel}>Re-generate existing</span>
+              </label>
+            </div>
+            <RunCancelButton label="GEN MSG" color="var(--accent)" status={sheetStatus} busy={sheetBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleGenConnectMsg} onCancel={handleCancelSheet} />
+          </div>
+        )}
+
+        {activeTab === 'generate' && generateView === 'gencomment' && (
+          <div style={s.tabPane}>
+            <DetailHeader title="GEN POST COMMENT" color="var(--accent2)" onBack={() => setGenerateView('grid')} />
+            <SheetInputBlock pasteUrl={sheetPasteUrl} sheetId={sheetId} sheetGid={sheetGid}
+              rowLimit={rowLimit} onPaste={handleSheetUrlPaste} onLimitChange={setRowLimit} />
+            <div style={s.settingsBlock}>
+              <label style={s.checkRow}>
+                <input type="checkbox" checked={genCommentRegen} onChange={e => setGenCommentRegen(e.target.checked)} />
+                <span style={s.dimLabel}>Re-generate existing</span>
+              </label>
+            </div>
+            <RunCancelButton label="GEN COMMENT" color="var(--accent2)" status={sheetStatus} busy={sheetBusy}
+              disabled={!sheetId.trim()} tick={tick} onStart={handleGenComment} onCancel={handleCancelSheet} />
           </div>
         )}
       </div>
+
+      {/* Flow visualization */}
+      {activeFlow && (
+        <FlowPanel flow={activeFlow} tick={tick} />
+      )}
 
       {/* Terminal */}
       {visibleLogs.length > 0 && (
@@ -823,25 +912,21 @@ const handleCrawlWebsite = useCallback(async () => {
 
       {likeModalOpen && (
         <AutoLikeModal
-          items={likeItems}
-          selected={likeSelected}
+          items={likeItems} selected={likeSelected}
           onToggle={i => setLikeSelected(prev => ({ ...prev, [i]: !prev[i] }))}
           delayBase={likeDelayBase} onDelayBaseChange={setLikeDelayBase}
           delayJitter={likeDelayJitter} onDelayJitterChange={setLikeDelayJitter}
-          onCancel={() => setLikeModalOpen(false)}
-          onSubmit={handleSubmitAutoLike}
+          onCancel={() => setLikeModalOpen(false)} onSubmit={handleSubmitAutoLike}
         />
       )}
 
       {commentModalOpen && (
         <AutoCommentModal
-          items={commentItems}
-          selected={commentSelected}
+          items={commentItems} selected={commentSelected}
           onToggle={key => setCommentSelected(prev => ({ ...prev, [key]: !prev[key] }))}
           delayBase={commentDelayBase} onDelayBaseChange={setCommentDelayBase}
           delayJitter={commentDelayJitter} onDelayJitterChange={setCommentDelayJitter}
-          onCancel={() => setCommentModalOpen(false)}
-          onSubmit={handleSubmitAutoComment}
+          onCancel={() => setCommentModalOpen(false)} onSubmit={handleSubmitAutoComment}
         />
       )}
     </div>
@@ -849,6 +934,127 @@ const handleCrawlWebsite = useCallback(async () => {
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
+
+function DetailHeader({ title, color, onBack }: { title: string; color: string; onBack: () => void }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px' }}>
+      <button onClick={onBack} style={{
+        background: 'none', border: '1px solid var(--border)', borderRadius: '2px',
+        color: 'var(--dim)', fontFamily: 'var(--font-mono)', fontSize: '10px',
+        padding: '3px 8px', cursor: 'pointer', letterSpacing: '1px',
+      }}>← BACK</button>
+      <span style={{ fontSize: '11px', fontWeight: 700, color, letterSpacing: '2px' }}>{title}</span>
+    </div>
+  )
+}
+
+function RunCancelButton({ label, color, status, busy, disabled, tick, onStart, onCancel }: {
+  label: string; color: string; status: BtnStatus; busy: boolean
+  disabled: boolean; tick: boolean; onStart: () => void; onCancel?: () => void
+}) {
+  const cancelable = busy && !!onCancel
+  return (
+    <button style={{
+      width: '100%', padding: '11px', border: `1.5px solid ${cancelable ? 'var(--danger)' : status === 'error' ? 'var(--danger)' : color}`,
+      borderRadius: '2px', background: 'transparent',
+      color: cancelable ? 'var(--danger)' : status === 'error' ? 'var(--danger)' : color,
+      fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: '11px', letterSpacing: '2px',
+      cursor: disabled && !busy ? 'not-allowed' : 'pointer',
+      opacity: disabled && !busy ? 0.45 : 1,
+      marginTop: '4px',
+    }}
+      onClick={cancelable ? onCancel : onStart}
+      disabled={!cancelable && (busy || disabled)}
+    >
+      {cancelable ? '⏹ HỦY'
+        : busy ? `${tick ? '>' : ' '} RUNNING…`
+        : status === 'done' ? `${label} ✓`
+        : `▶ ${label}`}
+    </button>
+  )
+}
+
+function SectionHead({ label }: { label: string }) {
+  return (
+    <div style={{
+      fontSize: '8px', letterSpacing: '2px', color: 'var(--dim)',
+      borderBottom: '1px solid var(--border)', paddingBottom: '4px',
+      marginBottom: '2px',
+    }}>{label}</div>
+  )
+}
+
+function SheetInputBlock({ pasteUrl, sheetId, sheetGid, rowLimit, onPaste, onLimitChange }: {
+  pasteUrl: string; sheetId: string; sheetGid: string
+  rowLimit: string; onPaste: (v: string) => void; onLimitChange: (v: string) => void
+}) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column' as const, gap: '6px' }}>
+      <input
+        style={{ ...s.input, borderColor: sheetId ? 'var(--accent3)' : undefined }}
+        placeholder="Paste Google Sheet URL…"
+        value={pasteUrl}
+        onChange={e => onPaste(e.target.value)}
+      />
+      {sheetId && (
+        <div style={s.parsedInfo}>
+          <span style={{ color: 'var(--accent3)' }}>ID </span>{sheetId.slice(0, 20)}…
+          {sheetGid && <><span style={{ color: 'var(--accent3)', marginLeft: 8 }}>GID </span>{sheetGid}</>}
+        </div>
+      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span style={s.dimLabel}>LIMIT</span>
+        <input style={{ ...s.inputSm, width: 60 }} placeholder="15" value={rowLimit} onChange={e => onLimitChange(e.target.value)} />
+      </div>
+    </div>
+  )
+}
+
+function ActionCard({ icon, label, desc, color, status, busy, disabled, tick, onStart, onCancel }: {
+  icon: string; label: string; desc: string; color: string
+  status: BtnStatus; busy: boolean; disabled: boolean; tick: boolean
+  onStart: () => void; onCancel?: () => void
+}) {
+  const cancelable = busy && !!onCancel
+  const isError = status === 'error'
+  const isDone  = status === 'done'
+  return (
+    <div style={{
+      border: `1px solid ${isError ? 'var(--danger)' : cancelable ? 'var(--danger)' : isDone ? color : 'var(--border)'}`,
+      borderRadius: '3px',
+      padding: '9px 10px',
+      background: 'var(--bg2)',
+      display: 'flex',
+      flexDirection: 'column' as const,
+      gap: '3px',
+    }}>
+      <span style={{ fontSize: '14px', color, lineHeight: 1 }}>{icon}</span>
+      <div style={{ fontSize: '10px', fontWeight: 700, color: isError ? 'var(--danger)' : color, letterSpacing: '1px' }}>
+        {label}{isDone ? ' ✓' : status === 'cancelled' ? ' ⏹' : ''}
+      </div>
+      <div style={{ fontSize: '9px', color: 'var(--text-soft)', marginBottom: '4px' }}>{desc}</div>
+      <button
+        style={{
+          padding: '4px 0',
+          border: `1px solid ${cancelable || isError ? 'var(--danger)' : color}`,
+          borderRadius: '2px',
+          background: 'transparent',
+          color: cancelable || isError ? 'var(--danger)' : color,
+          fontFamily: 'var(--font-mono)',
+          fontSize: '9px',
+          fontWeight: 700,
+          letterSpacing: '1px',
+          cursor: disabled && !busy ? 'not-allowed' : 'pointer',
+          opacity: disabled && !busy ? 0.45 : 1,
+        }}
+        onClick={cancelable ? onCancel : onStart}
+        disabled={!cancelable && (busy || disabled)}
+      >
+        {cancelable ? '⏹ HỦY' : busy ? `${tick ? '>' : ' '} RUNNING…` : 'START'}
+      </button>
+    </div>
+  )
+}
 
 function DownloadIcon({ color }: { color: string }) {
   return (
@@ -882,27 +1088,18 @@ function TermLine({ entry }: { entry: LogEntry }) {
 }
 
 function AutoLikeModal({ items, selected, onToggle, delayBase, onDelayBaseChange, delayJitter, onDelayJitterChange, onCancel, onSubmit }: {
-  items: LikeableItem[]
-  selected: Record<string, boolean>
-  onToggle: (key: string) => void
-  delayBase: string
-  onDelayBaseChange: (v: string) => void
-  delayJitter: string
-  onDelayJitterChange: (v: string) => void
-  onCancel: () => void
-  onSubmit: () => void
+  items: LikeableItem[]; selected: Record<string, boolean>; onToggle: (key: string) => void
+  delayBase: string; onDelayBaseChange: (v: string) => void
+  delayJitter: string; onDelayJitterChange: (v: string) => void
+  onCancel: () => void; onSubmit: () => void
 }) {
-  // Group items by user
   const grouped = items.reduce((acc, item) => {
     const key = item.entityUrn || item.name || 'Unknown'
     if (!acc[key]) acc[key] = []
     acc[key].push(item)
     return acc
   }, {} as Record<string, LikeableItem[]>)
-
-  // Count selected users
   const selectedCount = Object.keys(grouped).filter(key => selected[key]).length
-
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 100, display: 'flex', flexDirection: 'column' }}>
       <div style={{ background: 'var(--bg)', margin: 10, borderRadius: 8, border: '1px solid var(--border)', flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -910,38 +1107,25 @@ function AutoLikeModal({ items, selected, onToggle, delayBase, onDelayBaseChange
           Chọn user để LIKE ({selectedCount}/{Object.keys(grouped).length})
         </div>
         <div style={{ flex: 1, overflowY: 'auto' as const, padding: '6px 12px' }}>
-          {Object.keys(grouped).length === 0 && (
-            <div style={{ color: 'var(--dim)', fontSize: 12, padding: '10px 0' }}>Không tìm thấy bài viết nào có thể like.</div>
-          )}
-          {Object.entries(grouped).map(([key, posts]) => {
-            const displayName = posts[0].name || posts[0].entityUrn.slice(0, 30) || 'Unknown User'
-            return (
-              <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}>
-                <input type="checkbox" checked={!!selected[key]} onChange={() => onToggle(key)} style={{ marginTop: 0, flexShrink: 0 }} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ color: 'var(--text)', fontSize: 12, fontWeight: 600, marginBottom: 2 }}>{displayName}</div>
-                  <div style={{ color: 'var(--dim)', fontSize: 10 }}>{posts.length} bài viết</div>
-                </div>
-              </label>
-            )
-          })}
+          {Object.keys(grouped).length === 0 && <div style={{ color: 'var(--dim)', fontSize: 12, padding: '10px 0' }}>Không tìm thấy bài viết nào có thể like.</div>}
+          {Object.entries(grouped).map(([key, posts]) => (
+            <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={!!selected[key]} onChange={() => onToggle(key)} style={{ marginTop: 0, flexShrink: 0 }} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ color: 'var(--text)', fontSize: 12, fontWeight: 600, marginBottom: 2 }}>{posts[0].name || posts[0].entityUrn.slice(0, 30) || 'Unknown User'}</div>
+                <div style={{ color: 'var(--dim)', fontSize: 10 }}>{posts.length} bài viết</div>
+              </div>
+            </label>
+          ))}
         </div>
         <div style={{ padding: 10, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', gap: 8 }}>
-            <div style={{ flex: 1 }}>
-              <span style={{ fontSize: 10, color: 'var(--dim)' }}>DELAY CƠ BẢN (GIÂY)</span>
-              <input value={delayBase} onChange={e => onDelayBaseChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
-            </div>
-            <div style={{ flex: 1 }}>
-              <span style={{ fontSize: 10, color: 'var(--dim)' }}>RANDOM THÊM TỐI ĐA (GIÂY)</span>
-              <input value={delayJitter} onChange={e => onDelayJitterChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
-            </div>
+            <div style={{ flex: 1 }}><span style={{ fontSize: 10, color: 'var(--dim)' }}>DELAY (GIÂY)</span><input value={delayBase} onChange={e => onDelayBaseChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} /></div>
+            <div style={{ flex: 1 }}><span style={{ fontSize: 10, color: 'var(--dim)' }}>JITTER TỐI ĐA (GIÂY)</span><input value={delayJitter} onChange={e => onDelayJitterChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} /></div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button onClick={onCancel} style={{ flex: 1 }}>HỦY</button>
-            <button onClick={onSubmit} disabled={selectedCount === 0} style={{ flex: 2, fontWeight: 700 }}>
-              SUBMIT — LIKE {selectedCount} BÀI
-            </button>
+            <button onClick={onSubmit} disabled={selectedCount === 0} style={{ flex: 2, fontWeight: 700 }}>LIKE {selectedCount} USER</button>
           </div>
         </div>
       </div>
@@ -950,15 +1134,10 @@ function AutoLikeModal({ items, selected, onToggle, delayBase, onDelayBaseChange
 }
 
 function AutoCommentModal({ items, selected, onToggle, delayBase, onDelayBaseChange, delayJitter, onDelayJitterChange, onCancel, onSubmit }: {
-  items: LikeableItem[]
-  selected: Record<string, boolean>
-  onToggle: (key: string) => void
-  delayBase: string
-  onDelayBaseChange: (v: string) => void
-  delayJitter: string
-  onDelayJitterChange: (v: string) => void
-  onCancel: () => void
-  onSubmit: () => void
+  items: LikeableItem[]; selected: Record<string, boolean>; onToggle: (key: string) => void
+  delayBase: string; onDelayBaseChange: (v: string) => void
+  delayJitter: string; onDelayJitterChange: (v: string) => void
+  onCancel: () => void; onSubmit: () => void
 }) {
   const grouped = items.reduce((acc, item) => {
     const key = item.entityUrn || item.name || 'Unknown'
@@ -966,9 +1145,7 @@ function AutoCommentModal({ items, selected, onToggle, delayBase, onDelayBaseCha
     acc[key].push(item)
     return acc
   }, {} as Record<string, LikeableItem[]>)
-
   const selectedCount = Object.keys(grouped).filter(key => selected[key]).length
-
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 100, display: 'flex', flexDirection: 'column' }}>
       <div style={{ background: 'var(--bg)', margin: 10, borderRadius: 8, border: '1px solid var(--border)', flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -976,38 +1153,25 @@ function AutoCommentModal({ items, selected, onToggle, delayBase, onDelayBaseCha
           Chọn user để COMMENT ({selectedCount}/{Object.keys(grouped).length})
         </div>
         <div style={{ flex: 1, overflowY: 'auto' as const, padding: '6px 12px' }}>
-          {Object.keys(grouped).length === 0 && (
-            <div style={{ color: 'var(--dim)', fontSize: 12, padding: '10px 0' }}>Không tìm thấy bài viết nào có thể comment.</div>
-          )}
-          {Object.entries(grouped).map(([key, posts]) => {
-            const displayName = posts[0].name || posts[0].entityUrn.slice(0, 30) || 'Unknown User'
-            return (
-              <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}>
-                <input type="checkbox" checked={!!selected[key]} onChange={() => onToggle(key)} style={{ marginTop: 0, flexShrink: 0 }} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ color: 'var(--text)', fontSize: 12, fontWeight: 600, marginBottom: 2 }}>{displayName}</div>
-                  <div style={{ color: 'var(--dim)', fontSize: 10 }}>{posts.length} bài viết</div>
-                </div>
-              </label>
-            )
-          })}
+          {Object.keys(grouped).length === 0 && <div style={{ color: 'var(--dim)', fontSize: 12, padding: '10px 0' }}>Không tìm thấy bài viết nào có thể comment.</div>}
+          {Object.entries(grouped).map(([key, posts]) => (
+            <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={!!selected[key]} onChange={() => onToggle(key)} style={{ marginTop: 0, flexShrink: 0 }} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ color: 'var(--text)', fontSize: 12, fontWeight: 600, marginBottom: 2 }}>{posts[0].name || posts[0].entityUrn.slice(0, 30) || 'Unknown User'}</div>
+                <div style={{ color: 'var(--dim)', fontSize: 10 }}>{posts.length} bài viết</div>
+              </div>
+            </label>
+          ))}
         </div>
         <div style={{ padding: 10, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', gap: 8 }}>
-            <div style={{ flex: 1 }}>
-              <span style={{ fontSize: 10, color: 'var(--dim)' }}>DELAY CƠ BẢN (GIÂY)</span>
-              <input value={delayBase} onChange={e => onDelayBaseChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
-            </div>
-            <div style={{ flex: 1 }}>
-              <span style={{ fontSize: 10, color: 'var(--dim)' }}>RANDOM THÊM TỐI ĐA (GIÂY)</span>
-              <input value={delayJitter} onChange={e => onDelayJitterChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} />
-            </div>
+            <div style={{ flex: 1 }}><span style={{ fontSize: 10, color: 'var(--dim)' }}>DELAY (GIÂY)</span><input value={delayBase} onChange={e => onDelayBaseChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} /></div>
+            <div style={{ flex: 1 }}><span style={{ fontSize: 10, color: 'var(--dim)' }}>JITTER TỐI ĐA (GIÂY)</span><input value={delayJitter} onChange={e => onDelayJitterChange(e.target.value)} style={{ width: '100%', boxSizing: 'border-box' as const }} /></div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button onClick={onCancel} style={{ flex: 1 }}>HỦY</button>
-            <button onClick={onSubmit} disabled={selectedCount === 0} style={{ flex: 2, fontWeight: 700 }}>
-              SUBMIT — COMMENT {selectedCount} USERS
-            </button>
+            <button onClick={onSubmit} disabled={selectedCount === 0} style={{ flex: 2, fontWeight: 700 }}>COMMENT {selectedCount} USER</button>
           </div>
         </div>
       </div>
@@ -1020,12 +1184,11 @@ function CrawlButton({ label, color, status, busy, disabled, tick, onClick, onCa
   busy: boolean; disabled: boolean; tick: boolean; onClick: () => void; onCancel?: () => void; fullWidth?: boolean
 }) {
   const cancelable = busy && !!onCancel
-  const dangerColor = 'var(--danger)'
   return (
     <button style={{
       ...s.btn,
-      borderColor: status === 'error' ? dangerColor : cancelable ? dangerColor : color,
-      color: status === 'error' ? dangerColor : cancelable ? dangerColor : color,
+      borderColor: status === 'error' ? 'var(--danger)' : cancelable ? 'var(--danger)' : color,
+      color: status === 'error' ? 'var(--danger)' : cancelable ? 'var(--danger)' : color,
       cursor: cancelable ? 'pointer' : disabled ? 'not-allowed' : 'pointer',
       opacity: disabled && !busy ? 0.45 : 1,
       background: busy ? 'transparent' : `linear-gradient(135deg, ${color}18, ${color}08)`,
@@ -1076,27 +1239,17 @@ function buildWebsiteCsv(res: CrawlUrlResult): string {
 
 function WebsiteProgressPanel({ status, result }: { status: BtnStatus; result: CrawlUrlResult | null }) {
   const [animPct, setAnimPct] = useState(0)
-
   useEffect(() => {
     if (status !== 'fetching') { if (status !== 'done') setAnimPct(0); return }
     setAnimPct(5)
     const start = Date.now()
-    const id = setInterval(() => {
-      const elapsed = (Date.now() - start) / 1000
-      setAnimPct(Math.min(88, Math.round(5 + (elapsed / 50) * 83)))
-    }, 800)
+    const id = setInterval(() => { const elapsed = (Date.now() - start) / 1000; setAnimPct(Math.min(88, Math.round(5 + (elapsed / 50) * 83))) }, 800)
     return () => clearInterval(id)
   }, [status])
-
   const pct   = status === 'done' ? 100 : status === 'error' ? 0 : animPct
   const color = status === 'error' ? 'var(--danger)' : 'var(--accent3)'
   const phase = animPct < 55 ? 'crawling website…' : 'AI extracting…'
-
-  const handleDownload = () => {
-    if (!result) return
-    downloadCsv(buildWebsiteCsv(result), 'website_crawl_' + Date.now() + '.csv')
-  }
-
+  const handleDownload = () => { if (!result) return; downloadCsv(buildWebsiteCsv(result), 'website_crawl_' + Date.now() + '.csv') }
   return (
     <div style={s.progressPanel}>
       <div style={s.progressHead}>
@@ -1117,6 +1270,151 @@ function WebsiteProgressPanel({ status, result }: { status: BtnStatus; result: C
   )
 }
 
+// ── Flow visualization (ComfyUI-style node graph) ─────────────────────────
+interface ActiveFlow extends FlowDef {
+  step: number
+  done: boolean
+  error?: boolean
+}
+
+function FlowNode({ label, state, color, tick }: {
+  label: string
+  state: 'pending' | 'active' | 'done' | 'error'
+  color: string
+  tick: boolean
+}) {
+  const isPending = state === 'pending'
+  const isActive  = state === 'active'
+  const isDone    = state === 'done'
+  const isError   = state === 'error'
+
+  const borderColor = isError ? 'var(--danger)'
+    : isDone    ? color
+    : isActive  ? color
+    : 'var(--border)'
+
+  const bgColor = isError ? 'rgba(255,77,109,.08)'
+    : isDone    ? `${color}18`
+    : isActive  ? `${color}12`
+    : 'var(--bg)'
+
+  const textColor = isError ? 'var(--danger)'
+    : isDone    ? color
+    : isActive  ? color
+    : 'var(--dim)'
+
+  const glow = isActive && tick ? `0 0 10px ${color}60` : 'none'
+
+  return (
+    <div style={{
+      display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', minWidth: '52px',
+    }}>
+      <div style={{
+        width: '44px', height: '36px',
+        border: `1.5px solid ${borderColor}`,
+        borderRadius: '4px',
+        background: bgColor,
+        boxShadow: glow,
+        display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '2px',
+        transition: 'all .3s ease',
+        position: 'relative',
+      }}>
+        {isActive && (
+          <div style={{
+            position: 'absolute', inset: -1, borderRadius: '4px',
+            border: `1.5px solid ${color}`,
+            opacity: tick ? 0.6 : 0.2,
+            transition: 'opacity .4s ease',
+            pointerEvents: 'none',
+          }} />
+        )}
+        <div style={{
+          width: '8px', height: '8px', borderRadius: '50%',
+          background: isError ? 'var(--danger)' : isDone ? color : isActive ? color : 'var(--border)',
+          boxShadow: isActive && tick ? `0 0 8px ${color}` : 'none',
+          transition: 'all .3s ease',
+          flexShrink: 0,
+        }} />
+        {isActive && (
+          <div style={{ fontSize: '7px', color, fontFamily: 'var(--font-mono)', opacity: 0.7, letterSpacing: '0px' }}>
+            {tick ? '●●●' : '●●●'}
+          </div>
+        )}
+        {isDone && <div style={{ fontSize: '9px', color, lineHeight: 1 }}>✓</div>}
+        {isError && <div style={{ fontSize: '9px', color: 'var(--danger)', lineHeight: 1 }}>✗</div>}
+        {isPending && <div style={{ fontSize: '9px', color: 'var(--dim)', lineHeight: 1, opacity: 0.4 }}>·</div>}
+      </div>
+      <div style={{
+        fontSize: '8px', color: textColor, fontFamily: 'var(--font-mono)',
+        textAlign: 'center', letterSpacing: '0px', lineHeight: 1.3, whiteSpace: 'pre-wrap',
+        maxWidth: '54px',
+      }}>
+        {label}
+      </div>
+    </div>
+  )
+}
+
+function FlowPanel({ flow, tick }: { flow: ActiveFlow; tick: boolean }) {
+  const { title, color, steps, step, done, error } = flow
+
+  const getState = (i: number): 'pending' | 'active' | 'done' | 'error' => {
+    if (error && i === step) return 'error'
+    if (i < step) return 'done'
+    if (i === step) return done ? 'done' : 'active'
+    return 'pending'
+  }
+
+  return (
+    <div style={{
+      borderTop: `1px solid ${color}30`,
+      background: 'var(--bg2)',
+      padding: '10px 12px 8px',
+    }}>
+      <div style={{
+        fontSize: '8px', color, fontFamily: 'var(--font-mono)', letterSpacing: '2px',
+        marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px',
+      }}>
+        <span style={{
+          display: 'inline-block', width: '5px', height: '5px', borderRadius: '50%',
+          background: done ? color : error ? 'var(--danger)' : color,
+          boxShadow: !done && !error && tick ? `0 0 8px ${color}` : 'none',
+          transition: 'box-shadow .4s ease',
+        }} />
+        {title}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0px', overflowX: 'auto' }}>
+        {steps.map((label, i) => (
+          <div key={i} style={{ display: 'flex', alignItems: 'flex-start', flexShrink: 0 }}>
+            <FlowNode label={label} state={getState(i)} color={color} tick={tick} />
+            {i < steps.length - 1 && (
+              <div style={{
+                height: '36px', display: 'flex', alignItems: 'center', padding: '0 2px', flexShrink: 0,
+              }}>
+                <div style={{
+                  width: '12px', height: '1.5px',
+                  background: getState(i) === 'done' ? `${color}80` : 'var(--border)',
+                  transition: 'background .3s ease',
+                  position: 'relative',
+                }}>
+                  <div style={{
+                    position: 'absolute', right: '-2px', top: '-3px',
+                    width: 0, height: 0,
+                    borderLeft: `5px solid ${getState(i) === 'done' ? `${color}80` : 'var(--border)'}`,
+                    borderTop: '3.5px solid transparent',
+                    borderBottom: '3.5px solid transparent',
+                    transition: 'border-color .3s ease',
+                  }} />
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function StatusDot({ active, error, done }: { active: boolean; error: boolean; done: boolean }) {
   return (
     <div style={{
@@ -1131,40 +1429,43 @@ function StatusDot({ active, error, done }: { active: boolean; error: boolean; d
 // ── Styles ────────────────────────────────────────────────────────────────────
 const s = {
   shell:        { display: 'flex', flexDirection: 'column' as const, height: '100vh', background: 'var(--bg)', overflow: 'hidden' },
-  header:       { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px 10px', borderBottom: '1px solid var(--border)' },
+  header:       { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 16px 8px', borderBottom: '1px solid var(--border)' },
   headerLeft:   { display: 'flex', alignItems: 'center', gap: '10px' },
   logo:         { fontFamily: 'var(--font-head)', fontWeight: 800, fontSize: '20px', color: 'var(--accent)', letterSpacing: '-1px', lineHeight: 1, textShadow: '0 0 16px rgba(59,240,160,.5)' },
   title:        { fontFamily: 'var(--font-head)', fontWeight: 700, fontSize: '13px', color: 'var(--text)', letterSpacing: '2px' },
   subtitle:     { fontSize: '9px', color: 'var(--text-soft)', letterSpacing: '1px', marginTop: '1px' },
   tabBar:       { display: 'flex', borderBottom: '1px solid var(--border)', background: 'var(--bg2)' },
-  tabBtn:       { flex: 1, padding: '9px 4px', border: 'none', borderBottom: '2px solid transparent', background: 'transparent', color: 'var(--dim)', fontFamily: 'var(--font-mono)', fontSize: '9px', letterSpacing: '1.5px', cursor: 'pointer', transition: 'all .15s' },
+  tabBtn:       { flex: 1, padding: '8px 4px', border: 'none', borderBottom: '2px solid transparent', background: 'transparent', color: 'var(--dim)', fontFamily: 'var(--font-mono)', fontSize: '9px', letterSpacing: '1.5px', cursor: 'pointer', transition: 'all .15s' },
   tabBtnActive: { color: 'var(--accent3)', borderBottomColor: 'var(--accent3)' },
   tabContent:   { flex: 1, overflowY: 'auto' as const, minHeight: 0 },
-  tabPane:      { display: 'flex', flexDirection: 'column' as const, gap: '10px', padding: '14px 16px' },
+  tabPane:      { display: 'flex', flexDirection: 'column' as const, gap: '8px', padding: '12px 14px' },
   targetRow:    { display: 'flex', alignItems: 'center', gap: '8px' },
-  label:        { fontSize: '9px', color: 'var(--text-soft)', letterSpacing: '1.5px', flexShrink: 0 },
-  urlText:      { color: 'var(--accent2)', fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' as const, maxWidth: '260px' },
-  btnGrid:      { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' },
-  btn:          { padding: '11px 8px', border: '1.5px solid', borderRadius: '2px', fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: '11px', letterSpacing: '1.5px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', transition: 'all .2s ease', outline: 'none' },
-  btnPfx:       { fontSize: '13px', minWidth: '10px' },
-  fieldGroup:   { display: 'flex', flexDirection: 'column' as const, gap: '5px' },
-  input:        { width: '100%', padding: '7px 10px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: '2px', color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: '10px', outline: 'none', boxSizing: 'border-box' as const },
+  dimLabel:     { fontSize: '9px', color: 'var(--text-soft)', letterSpacing: '1px', flexShrink: 0 },
+  urlText:      { color: 'var(--accent2)', fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' as const, maxWidth: '240px' },
+  warnBanner:   { fontSize: '9px', color: 'var(--warn)', letterSpacing: '1px', textAlign: 'center' as const, padding: '3px 0' },
+  cardGrid2:    { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' },
+  settingsBlock:{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: '3px', padding: '8px 10px', display: 'flex', flexDirection: 'column' as const, gap: '6px' },
+  settingsRow:  { display: 'flex', gap: '8px', alignItems: 'flex-end' },
+  fieldGroup:   { display: 'flex', flexDirection: 'column' as const, gap: '4px' },
+  fieldGroupInline: { display: 'flex', flexDirection: 'column' as const, gap: '3px', flex: 1 },
+  input:        { width: '100%', padding: '6px 10px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: '2px', color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: '10px', outline: 'none', boxSizing: 'border-box' as const },
+  inputSm:      { width: '100%', padding: '5px 8px', background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: '2px', color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: '10px', outline: 'none', boxSizing: 'border-box' as const },
   parsedInfo:   { fontSize: '9px', color: 'var(--dim)', fontFamily: 'var(--font-mono)', padding: '1px 4px', lineHeight: 1.8 },
-  segmented:    { display: 'flex', gap: '0', border: '1px solid var(--border)', borderRadius: '2px', overflow: 'hidden' },
-  segBtn:       { flex: 1, padding: '7px', border: 'none', background: 'transparent', color: 'var(--dim)', fontFamily: 'var(--font-mono)', fontSize: '9px', letterSpacing: '1px', cursor: 'pointer', transition: 'all .15s' },
-  segBtnActive: { background: 'var(--accent3)20', color: 'var(--accent3)' },
+  checkRow:     { display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' },
   progressPanel:{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: '2px', overflow: 'hidden' },
-  progressHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 10px', borderBottom: '1px solid var(--border)', fontSize: '9px', letterSpacing: '1px' },
+  progressHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--border)', fontSize: '9px', letterSpacing: '1px' },
   barTrack:     { height: '3px', background: 'var(--border)' },
   barFill:      { height: '100%', transition: 'width .4s ease' },
   dlBtn:        { background: 'none', border: 'none', padding: '2px 3px', cursor: 'pointer', display: 'flex', alignItems: 'center', borderRadius: '3px', opacity: 0.85 },
+  btn:          { padding: '10px 8px', border: '1.5px solid', borderRadius: '2px', fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: '11px', letterSpacing: '1.5px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', transition: 'all .2s ease', outline: 'none' },
+  btnPfx:       { fontSize: '13px', minWidth: '10px' },
   terminal:     { borderTop: '1px solid var(--border)', background: '#060a0f' },
   termHead:     { display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', borderBottom: '1px solid #1e2736', background: '#0d1117' },
   termDots:     { display: 'flex', gap: '5px', flexShrink: 0 },
   dot:          { width: '8px', height: '8px', borderRadius: '50%', display: 'inline-block' },
   termTitle:    { flex: 1, fontSize: '9px', color: '#4a5568', letterSpacing: '2px', textAlign: 'center' as const },
   chevronBtn:   { background: 'none', border: 'none', color: '#4a5568', cursor: 'pointer', padding: '4px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '2px', flexShrink: 0, lineHeight: 1 },
-  termBody:     { maxHeight: '260px', overflowY: 'auto' as const, padding: '6px 0 4px' },
+  termBody:     { maxHeight: '220px', overflowY: 'auto' as const, padding: '6px 0 4px' },
   termLine:     { display: 'grid', gridTemplateColumns: '10px 34px 20px 1fr', gap: '6px', padding: '1px 10px', fontSize: '10px', fontFamily: 'var(--font-mono)', lineHeight: '1.7', alignItems: 'start' },
-  footer:       { padding: '7px 16px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', fontSize: '9px', color: 'var(--text-soft)', letterSpacing: '1px' },
+  footer:       { padding: '6px 16px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', fontSize: '9px', color: 'var(--text-soft)', letterSpacing: '1px' },
 }
