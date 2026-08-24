@@ -227,7 +227,16 @@ export default function App() {
         if (p.phase === 'done')      { setLeadStatus('done');      setLeadProgress(prev => ({ ...prev, phase: 'done', total: p.total ?? prev.total })); pushLog({ level: 'info', source: 'lead', text: `✓ ${p.total} leads`, ts: Date.now() }) }
         if (p.phase === 'cancelled') { setLeadStatus('cancelled'); setLeadProgress(prev => ({ ...prev, phase: 'done', total: p.total ?? prev.total })); pushLog({ level: 'info', source: 'lead', text: `⏹ Đã hủy — ${p.total} leads`, ts: Date.now() }) }
       }
-      if (msg.type === 'CRAWL_LEAD_RESULT') { const r = msg as CrawlResult; if (!r.ok) { setLeadStatus('error'); pushLog({ level: 'error', source: 'lead', text: `✗ ${r.error}`, ts: Date.now() }) } }
+      if (msg.type === 'CRAWL_LEAD_RESULT') {
+        const r = msg as CrawlResult & { queued?: boolean; jobId?: string }
+        if (r.queued) {
+          setLeadStatus('done')
+          pushLog({ level: 'info', source: 'lead', text: `✓ Job queued (ID: ${r.jobId})`, ts: Date.now() })
+        } else if (!r.ok) {
+          setLeadStatus('error')
+          pushLog({ level: 'error', source: 'lead', text: `✗ ${r.error}`, ts: Date.now() })
+        }
+      }
       if (msg.type === 'CRAWL_COMPANY_PROGRESS') {
         const p = msg as CompanyCrawlProgress
         if (p.phase === 'fetch')     { setCompanyStatus('fetching');  setCompanyProgress(prev => ({ ...prev, phase: 'fetch', fetched: p.fetched ?? prev.fetched, total: p.total ?? prev.total })) }
@@ -235,7 +244,16 @@ export default function App() {
         if (p.phase === 'done')      { setCompanyStatus('done');      setCompanyProgress(prev => ({ ...prev, phase: 'done', total: p.total ?? prev.total })); pushLog({ level: 'info', source: 'company', text: `✓ ${p.total} companies`, ts: Date.now() }) }
         if (p.phase === 'cancelled') { setCompanyStatus('cancelled'); setCompanyProgress(prev => ({ ...prev, phase: 'done', total: p.total ?? prev.total })); pushLog({ level: 'info', source: 'company', text: `⏹ Đã hủy — ${p.total} companies`, ts: Date.now() }) }
       }
-      if (msg.type === 'CRAWL_COMPANY_RESULT') { const r = msg as CompanyCrawlResult; if (!r.ok) { setCompanyStatus('error'); pushLog({ level: 'error', source: 'company', text: `✗ ${r.error}`, ts: Date.now() }) } }
+      if (msg.type === 'CRAWL_COMPANY_RESULT') {
+        const r = msg as CompanyCrawlResult & { queued?: boolean; jobId?: string }
+        if (r.queued) {
+          setCompanyStatus('done')
+          pushLog({ level: 'info', source: 'company', text: `✓ Job queued (ID: ${r.jobId})`, ts: Date.now() })
+        } else if (!r.ok) {
+          setCompanyStatus('error')
+          pushLog({ level: 'error', source: 'company', text: `✗ ${r.error}`, ts: Date.now() })
+        }
+      }
       if (msg.type === 'AUTO_LIKE_COMMENT_LOG') {
         const m = msg as unknown as { kind: 'like' | 'comment'; line: string }
         pushLog({ level: /error|traceback/i.test(m.line) ? 'error' : 'info', source: m.kind, text: m.line, ts: Date.now() })
@@ -296,30 +314,58 @@ export default function App() {
     })
   }, [])
 
+  // ── LinkedIn crawl mode ───────────────────────────────────────────────────
+  // runNow=true → stream SSE ngay; false → queue job trên BE
+  const [crawlRunNow, setCrawlRunNow] = useState(true)
+
   // ── Handlers ──────────────────────────────────────────────────────────────
   const handleCrawlLead = useCallback(() => {
-    if (!tabId) return
     setLeadStatus('fetching'); setLeadProgress(DEFAULT_PROGRESS); setLeadCsv(null)
-    pushLog({ level: 'info', source: 'lead', text: '▶ START CRAWL LEAD', ts: Date.now() })
-    sendToTab({ type: 'START_CRAWL_LEAD' }).catch(err => { setLeadStatus('error'); pushLog({ level: 'error', source: 'lead', text: err.message, ts: Date.now() }) })
-  }, [tabId, sendToTab, pushLog])
+    const modeLabel = crawlRunNow ? 'live' : 'queued'
+    pushLog({ level: 'info', source: 'lead', text: `▶ CRAWL LEAD (BE · ${modeLabel})`, ts: Date.now() })
+    chrome.runtime.sendMessage({
+      type: 'START_CRAWL_LEAD_BE',
+      payload: {
+        spreadsheet_id: sheetId.trim() || null,
+        gid:   sheetGid ? Number(sheetGid) : null,
+        run_now: crawlRunNow,
+      },
+    }, (res) => {
+      if (!res?.ok) {
+        setLeadStatus('error')
+        pushLog({ level: 'error', source: 'lead', text: res?.error ?? 'Không gửi được lệnh crawl', ts: Date.now() })
+      }
+    })
+  }, [sheetId, sheetGid, crawlRunNow, pushLog])
 
   const handleCancelLead = useCallback(() => {
     pushLog({ level: 'info', source: 'lead', text: '⏹ Đang hủy…', ts: Date.now() })
-    sendToTab({ type: 'CANCEL_JOB', job: 'lead' }).catch(() => {})
-  }, [sendToTab, pushLog])
+    chrome.runtime.sendMessage({ type: 'CANCEL_CRAWL_LEAD_BE' })
+  }, [pushLog])
 
   const handleCrawlCompany = useCallback(() => {
-    if (!tabId) return
     setCompanyStatus('fetching'); setCompanyProgress(DEFAULT_PROGRESS); setCompanyCsv(null)
-    pushLog({ level: 'info', source: 'company', text: '▶ START CRAWL COMPANY', ts: Date.now() })
-    sendToTab({ type: 'START_CRAWL_COMPANY' }).catch(err => { setCompanyStatus('error'); pushLog({ level: 'error', source: 'company', text: err.message, ts: Date.now() }) })
-  }, [tabId, sendToTab, pushLog])
+    const modeLabel = crawlRunNow ? 'live' : 'queued'
+    pushLog({ level: 'info', source: 'company', text: `▶ CRAWL COMPANY (BE · ${modeLabel})`, ts: Date.now() })
+    chrome.runtime.sendMessage({
+      type: 'START_CRAWL_COMPANY_BE',
+      payload: {
+        spreadsheet_id: sheetId.trim() || null,
+        gid:   sheetGid ? Number(sheetGid) : null,
+        run_now: crawlRunNow,
+      },
+    }, (res) => {
+      if (!res?.ok) {
+        setCompanyStatus('error')
+        pushLog({ level: 'error', source: 'company', text: res?.error ?? 'Không gửi được lệnh crawl', ts: Date.now() })
+      }
+    })
+  }, [sheetId, sheetGid, crawlRunNow, pushLog])
 
   const handleCancelCompany = useCallback(() => {
     pushLog({ level: 'info', source: 'company', text: '⏹ Đang hủy…', ts: Date.now() })
-    sendToTab({ type: 'CANCEL_JOB', job: 'company' }).catch(() => {})
-  }, [sendToTab, pushLog])
+    chrome.runtime.sendMessage({ type: 'CANCEL_CRAWL_COMPANY_BE' })
+  }, [pushLog])
 
   const websiteAbortRef = useRef<AbortController | null>(null)
 
@@ -621,9 +667,45 @@ const handleCrawlWebsite = useCallback(async () => {
                 ⚠ Navigate to LinkedIn Sales Navigator (linkedin.com/sales) to enable crawl
               </div>
             )}
+
+            {/* Sheet destination (optional — reuse sheet tab state) */}
+            <div style={s.fieldGroup}>
+              <span style={s.label}>→ SHEET URL (tuỳ chọn)</span>
+              <input
+                style={{ ...s.input, borderColor: sheetId ? 'var(--accent3)' : undefined }}
+                placeholder="Paste Google Sheet URL để tự ghi kết quả…"
+                value={sheetPasteUrl}
+                onChange={e => handleSheetUrlPaste(e.target.value)}
+              />
+              {sheetId && (
+                <div style={s.parsedInfo}>
+                  <span style={{ color: 'var(--accent3)' }}>ID </span>{sheetId.slice(0, 20)}…
+                  {sheetGid && <><span style={{ color: 'var(--accent3)', marginLeft: 8 }}>GID </span>{sheetGid}</>}
+                </div>
+              )}
+            </div>
+
+            {/* Run mode toggle */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 2 }}>
+              <span style={s.label}>MODE</span>
+              <div style={s.segmented}>
+                <button
+                  style={{ ...s.segBtn, ...(crawlRunNow ? s.segBtnActive : {}) }}
+                  onClick={() => setCrawlRunNow(true)}
+                >▶ Live</button>
+                <button
+                  style={{ ...s.segBtn, ...(!crawlRunNow ? s.segBtnActive : {}) }}
+                  onClick={() => setCrawlRunNow(false)}
+                >⏩ Queue</button>
+              </div>
+              <span style={{ fontSize: '9px', color: 'var(--dim)' }}>
+                {crawlRunNow ? 'stream SSE ngay' : 'chạy ngầm BE'}
+              </span>
+            </div>
+
             <div style={s.btnGrid}>
-              <CrawlButton label="CRAWL LEAD" color="var(--accent)" status={leadStatus} busy={leadBusy} disabled={!tabId || !isLinkedInPage || companyBusy} tick={tick} onClick={handleCrawlLead} onCancel={handleCancelLead} />
-              <CrawlButton label="CRAWL COMPANY" color="var(--accent2)" status={companyStatus} busy={companyBusy} disabled={!tabId || !isLinkedInPage || leadBusy} tick={tick} onClick={handleCrawlCompany} onCancel={handleCancelCompany} />
+              <CrawlButton label="CRAWL LEAD" color="var(--accent)" status={leadStatus} busy={leadBusy} disabled={!isLinkedInPage || companyBusy} tick={tick} onClick={handleCrawlLead} onCancel={handleCancelLead} />
+              <CrawlButton label="CRAWL COMPANY" color="var(--accent2)" status={companyStatus} busy={companyBusy} disabled={!isLinkedInPage || leadBusy} tick={tick} onClick={handleCrawlCompany} onCancel={handleCancelCompany} />
             </div>
             {(leadBusy || leadStatus === 'done' || leadStatus === 'error') && (
               <ProgressPanel status={leadStatus} progress={leadProgress} label="LEAD" color="var(--accent)"

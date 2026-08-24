@@ -57,8 +57,17 @@ type SheetPayload = {
 
 async function _getLinkedInCookies(): Promise<Array<{ name: string; value: string }>> {
   return new Promise((resolve) => {
-    chrome.cookies.getAll({ domain: '.linkedin.com' }, (cookies) => {
-      resolve(cookies.map(c => ({ name: c.name, value: c.value })))
+    // Dùng URL để lấy tất cả cookies accessible to linkedin.com (bao gồm www.linkedin.com, .linkedin.com)
+    chrome.cookies.getAll({ url: 'https://www.linkedin.com' }, (cookies) => {
+      const seen = new Set<string>()
+      const result: Array<{ name: string; value: string }> = []
+      for (const c of cookies) {
+        if (!seen.has(c.name)) {
+          seen.add(c.name)
+          result.push({ name: c.name, value: c.value })
+        }
+      }
+      resolve(result)
     })
   })
 }
@@ -351,6 +360,214 @@ async function runDirectSheetPreview(payload: DirectSheetPayload, kind: 'like' |
   }
 }
 
+// ── Crawl Lead / Company via BE ───────────────────────────────────────────────
+
+let leadCrawlController:    AbortController | null = null
+let companyCrawlController: AbortController | null = null
+
+async function _getLatestLiQuery(keyword: string): Promise<{ query: string; tabId: number } | null> {
+  return new Promise((resolve) => {
+    chrome.storage.session.get(['networkLog'], (result) => {
+      const log: chrome.webRequest.WebRequestDetails[] = result.networkLog ?? []
+      const match = log.find(e => e.url.includes(keyword))
+      if (!match) { resolve(null); return }
+      const m = match.url.match(/[?&]query=([^&]+)/)
+      if (!m?.[1]) { resolve(null); return }
+      resolve({ query: m[1], tabId: match.tabId })
+    })
+  })
+}
+
+function _getBestLiHeaders(): Record<string, string> {
+  let best: Record<string, string> = {}
+  let bestTime = 0
+  for (const [, entry] of liTrackHeadersByTab) {
+    if (entry.capturedAt > bestTime) {
+      bestTime = entry.capturedAt
+      best = entry.headers
+    }
+  }
+  return best
+}
+
+async function startCrawlBE(
+  kind: 'lead' | 'company',
+  payload: {
+    spreadsheet_id?: string | null
+    gid?: number | null
+    limit?: number | null
+    run_now?: boolean
+  }
+) {
+  const ctrl = new AbortController()
+  if (kind === 'lead') { leadCrawlController?.abort(); leadCrawlController = ctrl }
+  else                 { companyCrawlController?.abort(); companyCrawlController = ctrl }
+
+  const apiUrl  = await _getApiUrl()
+  const cookies = await _getLinkedInCookies()
+  const jsessionid = cookies.find(c => c.name === 'JSESSIONID')?.value?.replace(/"/g, '') ?? ''
+  const li_identity = cookies.find(c => c.name === 'LI_IDENTITY')?.value ?? ''
+
+  const keyword = kind === 'lead' ? 'salesApiLeadSearch' : 'salesApiAccountSearch'
+  const queryResult = await _getLatestLiQuery(keyword)
+  const query = queryResult?.query ?? null
+  const liHeaders = queryResult?.tabId
+    ? (liTrackHeadersByTab.get(queryResult.tabId)?.headers ?? _getBestLiHeaders())
+    : _getBestLiHeaders()
+
+  const progressType = kind === 'lead' ? 'CRAWL_LEAD_PROGRESS' : 'CRAWL_COMPANY_PROGRESS'
+  const csvType     = kind === 'lead' ? 'CRAWL_LEAD_CSV'      : 'CRAWL_COMPANY_CSV'
+  const resultType  = kind === 'lead' ? 'CRAWL_LEAD_RESULT'   : 'CRAWL_COMPANY_RESULT'
+  const source      = kind
+
+  const broadcast = (msg: object) => chrome.runtime.sendMessage(msg).catch(() => {})
+
+  const broadcastLog = (text: string, level: 'info' | 'warn' | 'error' = 'info') =>
+    broadcast({ type: 'LOG_ENTRY', level, source, text, ts: Date.now() })
+
+  if (!query) {
+    broadcastLog('✗ Không tìm thấy search query — hãy thực hiện search trên Sales Navigator trước', 'error')
+    broadcast({ type: resultType, ok: false, error: 'no query' })
+    return
+  }
+  if (!jsessionid) {
+    broadcastLog('✗ Không tìm thấy JSESSIONID — hãy đảm bảo đang đăng nhập LinkedIn', 'error')
+    broadcast({ type: resultType, ok: false, error: 'no jsessionid' })
+    return
+  }
+
+  const jobPayload = {
+    query,
+    cookies,
+    jsessionid,
+    li_identity,
+    ...(Object.keys(liHeaders).length ? { li_headers: liHeaders } : {}),
+    ...(payload.spreadsheet_id ? { spreadsheet_id: payload.spreadsheet_id } : {}),
+    ...(payload.gid != null    ? { gid:            payload.gid             } : {}),
+    ...(payload.limit != null  ? { limit:           payload.limit          } : {}),
+  }
+
+  const runNow = payload.run_now !== false  // default true
+
+  if (!runNow) {
+    // Queue mode: fire and forget
+    try {
+      const res = await fetch(`${apiUrl}/queue/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_type: `crawl-${kind}`, payload: jobPayload, run_now: false }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      const data = await res.json() as { ok: boolean; job_id?: string }
+      if (data.ok) {
+        broadcastLog(`✓ Job queued — ID: ${data.job_id}`)
+        broadcast({ type: resultType, ok: true, count: 0, queued: true, jobId: data.job_id })
+      } else {
+        broadcastLog('✗ Queue thất bại', 'error')
+        broadcast({ type: resultType, ok: false, error: 'queue failed' })
+      }
+    } catch (e) {
+      broadcastLog(`✗ ${(e as Error).message}`, 'error')
+      broadcast({ type: resultType, ok: false, error: String(e) })
+    }
+    return
+  }
+
+  // Run now mode: SSE stream
+  let totalLeads = 0
+  try {
+    const res = await fetch(`${apiUrl}/queue/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_type: `crawl-${kind}`, payload: jobPayload, run_now: true }),
+      signal: ctrl.signal,
+    })
+
+    if (!res.ok) {
+      broadcastLog(`✗ Server lỗi HTTP ${res.status}`, 'error')
+      broadcast({ type: resultType, ok: false, error: `HTTP ${res.status}` })
+      return
+    }
+
+    const reader  = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const IDLE_MS = 120_000
+
+    while (true) {
+      const { done, value } = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('SSE idle timeout')), IDLE_MS)
+        ),
+      ])
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop() ?? ''
+
+      for (const part of parts) {
+        for (const raw of part.split('\n')) {
+          if (!raw.startsWith('data: ')) continue
+          const text = raw.slice(6).trim()
+          if (!text || text.startsWith(': keepalive')) continue
+
+          if (text.startsWith('__EXIT__:')) {
+            const code = parseInt(text.split(':')[1] ?? '1', 10)
+            broadcast({ type: resultType, ok: code === 0, count: totalLeads })
+
+          } else if (text.startsWith('__PHASE__:')) {
+            // __PHASE__:fetch:X:Y  or  __PHASE__:enrich:X:Y
+            const [, phase, xStr, yStr] = text.split(':')
+            const x = parseInt(xStr ?? '0', 10)
+            const y = parseInt(yStr ?? '0', 10)
+            if (phase === 'fetch') {
+              totalLeads = y
+              broadcast({ type: progressType, phase: 'fetch', fetched: x, total: y })
+            } else if (phase === 'enrich') {
+              broadcast({ type: progressType, phase: 'enrich', current: x, total: y })
+            }
+
+          } else if (text.startsWith('__CSV__:')) {
+            // Decode base64 CSV → download
+            const b64 = text.slice(8)
+            try {
+              const csvBytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
+              const csvContent = new TextDecoder('utf-8').decode(csvBytes)
+              const ts = Date.now()
+              const filename = kind === 'lead'
+                ? `linkedin_leads_${ts}.csv`
+                : `linkedin_companies_${ts}.csv`
+              broadcast({ type: csvType, csv: csvContent, filename, count: totalLeads })
+            } catch {
+              broadcastLog('⚠ Không decode được CSV', 'warn')
+            }
+
+          } else if (text.startsWith('__SHEET__:')) {
+            const sheetUrl = text.slice(10)
+            broadcastLog(`✓ Đã ghi sheet: ${sheetUrl}`)
+
+          } else if (text.startsWith('__ERROR__:')) {
+            broadcastLog(`✗ ${text.slice(10)}`, 'error')
+
+          } else {
+            broadcastLog(text)
+          }
+        }
+      }
+    }
+  } catch (e: unknown) {
+    if ((e as Error).name === 'AbortError') {
+      broadcastLog('⏹ Đã hủy')
+      broadcast({ type: progressType, phase: 'cancelled', total: totalLeads })
+      return
+    }
+    broadcastLog(`✗ ${(e as Error).message}`, 'error')
+    broadcast({ type: resultType, ok: false, error: String(e) })
+  }
+}
+
 // ── Message handler ───────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'GET_NETWORK_LOG') {
@@ -380,6 +597,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'GET_LI_TRACK_HEADERS') {
     const tabId = sender.tab?.id
     sendResponse(tabId !== undefined ? (liTrackHeadersByTab.get(tabId) ?? null) : null)
+    return true
+  }
+
+  if (message.type === 'START_CRAWL_LEAD_BE') {
+    startCrawlBE('lead', message.payload ?? {}).catch(console.error)
+    sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'START_CRAWL_COMPANY_BE') {
+    startCrawlBE('company', message.payload ?? {}).catch(console.error)
+    sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'CANCEL_CRAWL_LEAD_BE') {
+    leadCrawlController?.abort()
+    sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'CANCEL_CRAWL_COMPANY_BE') {
+    companyCrawlController?.abort()
+    sendResponse({ ok: true })
     return true
   }
 
