@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "Crawl Linked",
+  "name": "Sunie",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxcB8ATX68YO96iCuDWyKkEEhdlCXSAP17NeVwIgg7yrGDp8jf+LeNINRlWvkkHNyoav4EWGpvzR+C/eT2kBuMBFTsEjC0edGTuEelWIHXh77DWjj8FQyiDjDOZ1PYQJBTlQh/8erYJa5ZciJGWmHnpmTzeLFgYo7+/sAy0DH4VjQP08dzNCtRf2BeSGkee6V6qVPsrUncEkkwRCtZlHIe0ZMJvRQSHPMNgGTxRbrpoEgQUyLIvm1zTh0ye6+Ur1bEwhYyNf6kPR2yUiJ2S+ClJDQvzaID0kDcyfLanM7vcZuuiXQQLPJ7eflSPfon6Aaa6l4kokBxeOo2DwVs4RSWwIDAQAB",
   "version": "1.2.8",
   "description": "Crawl network requests and localStorage from any page",
   "action": {
-    "default_title": "Crawl Linked"
+    "default_title": "Sunie"
   },
   "side_panel": {
     "default_path": "src/popup/index.html"
@@ -32,7 +33,8 @@
     "declarativeNetRequestWithHostAccess",
     "downloads",
     "sidePanel",
-    "notifications"
+    "notifications",
+    "identity"
   ],
   "host_permissions": [
     "<all_urls>"

@@ -1,7 +1,7 @@
 // src/lib/googleServiceAuth.ts
 // Tự ký JWT bằng service-account private key (Web Crypto) và đổi lấy access token
 // Google OAuth2 — dùng để gọi trực tiếp Google Sheets API, không qua backend.
-import credential from '../credentials/crawl-data-492104-6b035b0812b4.json'
+import credential from '../credentials/crawl-data-492104-77462d1d0c20.json'
 
 interface TokenCache {
   accessToken: string

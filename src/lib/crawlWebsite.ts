@@ -1,3 +1,5 @@
+import { getAuthHeaders } from './supabase'
+
 const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://10.1.4.200:3006'
 
 export interface CrawlUrlResult {
@@ -33,9 +35,10 @@ export async function checkServer(): Promise<boolean> {
 
 /** Crawl 1 URL — gọi POST /crawl */
 export async function crawlUrl(url: string, signal?: AbortSignal): Promise<CrawlUrlResult> {
+  const authHeaders = await getAuthHeaders()
   const res = await fetch(`${API_URL}/crawl`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({ url }),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
   })
@@ -92,9 +95,10 @@ export async function enrichSheetStream(
   opts: { spreadsheetId: string; gid?: number; sheetName?: string; limit?: number },
   onLine: (line: string) => void,
 ): Promise<{ ok: boolean }> {
+  const authHeaders = await getAuthHeaders()
   const res = await fetch(`${API_URL}/enrich-sheet`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({
       spreadsheet_id: opts.spreadsheetId,
       gid: opts.gid ?? null,
@@ -121,9 +125,10 @@ export async function linkedinSheetStream(
   },
   onLine: (line: string) => void,
 ): Promise<{ ok: boolean }> {
+  const authHeaders = await getAuthHeaders()
   const res = await fetch(`${API_URL}/linkedin-sheet`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({
       spreadsheet_id: opts.spreadsheetId,
       gid: opts.gid ?? null,
@@ -145,9 +150,10 @@ export async function crawlSheet(opts: {
   urlColumn?: string
   limit?: number
 }): Promise<CrawlSheetResult> {
+  const authHeaders = await getAuthHeaders()
   const res = await fetch(`${API_URL}/crawl-sheet`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify({
       spreadsheet_id: opts.spreadsheetId,
       gid: opts.gid ?? null,

@@ -315,48 +315,67 @@ async function startLinkedInViaTab(payload: SheetPayload) {
   }
 }
 
-// ── Auto Like / Auto Comment — đọc sheet trực tiếp (chưa gọi LinkedIn thật) ───
+// ── Auto Like / Auto Comment — gửi job lên BE queue ─────────────────────────
 
-type DirectSheetPayload = { spreadsheet_id: string; gid: number | null }
-
-async function _appendAutoLikeCommentLog(line: string) {
-  const data = await chrome.storage.local.get(['autoLikeCommentLogs'])
-  const logs: string[] = data.autoLikeCommentLogs ?? []
-  logs.push(line)
-  await chrome.storage.local.set({ autoLikeCommentLogs: logs.slice(-200) })
+type LikeableItemPayload = {
+  rowIndex: number
+  entityUrn: string
+  snippet: string
+  url: string
+  activityId: string
+  urnType: 'activity' | 'ugcPost' | 'share'
+  name?: string
+  message?: string
 }
 
-function _broadcastAutoLikeComment(msg: object) {
-  chrome.runtime.sendMessage(msg).catch(() => { /* popup có thể đang đóng */ })
-}
+async function startAutoLikeCommentBE(
+  kind: 'like' | 'comment',
+  items: LikeableItemPayload[],
+  delayBaseMs: number,
+  delayJitterMs: number,
+): Promise<void> {
+  const broadcast = (msg: object) => chrome.runtime.sendMessage(msg).catch(() => {})
+  const broadcastLog = (text: string, level: 'info' | 'warn' | 'error' = 'info') =>
+    broadcast({ type: 'LOG_ENTRY', level, source: kind, text, ts: Date.now() })
 
-async function runDirectSheetPreview(payload: DirectSheetPayload, kind: 'like' | 'comment', label: string) {
-  await chrome.storage.local.set({ autoLikeCommentStatus: 'running', autoLikeCommentLogs: [] })
-  _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_STATUS', kind, status: 'running' })
+  const apiUrl   = await _getApiUrl()
+  const cookies  = await _getLinkedInCookies()
+  const jsessionid = cookies.find(c => c.name === 'JSESSIONID')?.value?.replace(/"/g, '') ?? ''
 
-  const log = (line: string) => {
-    _appendAutoLikeCommentLog(line)
-    _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_LOG', kind, line })
+  if (!jsessionid) {
+    broadcastLog('✗ Không tìm thấy JSESSIONID — hãy đảm bảo đang đăng nhập LinkedIn', 'error')
+    broadcast({ type: 'LIKE_COMMENT_RESULT', kind, ok: false, error: 'no jsessionid' })
+    return
+  }
+
+  const liHeaders = _getBestLiHeaders()
+  const jobPayload = {
+    items,
+    cookies,
+    jsessionid,
+    delay_base:   delayBaseMs / 1000,
+    delay_jitter: delayJitterMs / 1000,
+    ...(Object.keys(liHeaders).length ? { li_headers: liHeaders } : {}),
   }
 
   try {
-    log(`▶ ${label} — đọc sheet trực tiếp…`)
-    const rows = await readPostUrls({ spreadsheetId: payload.spreadsheet_id, gid: payload.gid })
-    if (!rows.length) {
-      log('Không tìm thấy row nào có url trong urlPost1/urlPost2/urlPost3.')
+    const res = await fetch(`${apiUrl}/queue/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_type: `auto-${kind}`, payload: jobPayload, run_now: false }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    const data = await res.json() as { ok: boolean; job_id?: string; error?: string }
+    if (data.ok) {
+      broadcastLog(`✓ Job queued — ID: ${data.job_id}`)
+      broadcast({ type: 'LIKE_COMMENT_RESULT', kind, ok: true, jobId: data.job_id })
     } else {
-      for (const row of rows) {
-        log(`row #${row.index}: ${row.urls.join(', ')}`)
-      }
-      log(`✓ Đọc xong — ${rows.length} row có url (chưa thực hiện ${label.toLowerCase()} thật)`)
+      broadcastLog(`✗ Queue thất bại: ${data.error ?? 'unknown'}`, 'error')
+      broadcast({ type: 'LIKE_COMMENT_RESULT', kind, ok: false, error: 'queue failed' })
     }
-    await chrome.storage.local.set({ autoLikeCommentStatus: 'done' })
-    _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_STATUS', kind, status: 'done' })
   } catch (e: unknown) {
-    const msg = `✗ ${e instanceof Error ? e.message : String(e)}`
-    log(msg)
-    await chrome.storage.local.set({ autoLikeCommentStatus: 'error' })
-    _broadcastAutoLikeComment({ type: 'AUTO_LIKE_COMMENT_STATUS', kind, status: 'error' })
+    broadcastLog(`✗ ${(e as Error).message}`, 'error')
+    broadcast({ type: 'LIKE_COMMENT_RESULT', kind, ok: false, error: String(e) })
   }
 }
 
@@ -885,8 +904,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
+  if (message.type === 'START_AUTO_LIKE_BE') {
+    startAutoLikeCommentBE('like', message.items, message.delayBaseMs, message.delayJitterMs).catch(console.error)
+    sendResponse({ ok: true })
+    return true
+  }
+
+  if (message.type === 'START_AUTO_COMMENT_BE') {
+    startAutoLikeCommentBE('comment', message.items, message.delayBaseMs, message.delayJitterMs).catch(console.error)
+    sendResponse({ ok: true })
+    return true
+  }
+
   if (message.type === 'START_AUTO_COMMENT') {
-    runDirectSheetPreview(message.payload, 'comment', 'Auto Comment').catch(console.error)
     sendResponse({ ok: true })
     return true
   }
